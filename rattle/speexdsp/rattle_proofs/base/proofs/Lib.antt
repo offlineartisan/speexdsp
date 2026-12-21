@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod SpeexDspTheorems
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+use Rattle.speexdsp_base.crate.needs
+
+pub ruleset default_tactic = (with_elements, auto)
+
+pub kf_bfly5_soa_base-store5-requires {𝓁} : needs.kf_bfly5_soa_base-store5-requires-goal {𝓁}
+kf_bfly5_soa_base-store5-requires known =
+    ( at_bound known.loop-u.re known.i0.result known.element-re.is
+    , at_bound known.loop-u.re known.i1.result known.element-re-2.is
+    , at_bound known.loop-u.re known.i2.result known.element-re-3.is
+    , at_bound known.loop-u.re known.i3.result known.element-re-4.is
+    , at_bound known.loop-u.re known.i4.result known.element-re-5.is
+    )
+
+pub kf_bfly5_soa_base-store5-2-requires {𝓁} : needs.kf_bfly5_soa_base-store5-2-requires-goal {𝓁}
+kf_bfly5_soa_base-store5-2-requires known =
+    ( at_bound known.loop-u.im known.i0.result known.element-im.is
+    , at_bound known.loop-u.im known.i1.result known.element-im-2.is
+    , at_bound known.loop-u.im known.i2.result known.element-im-3.is
+    , at_bound known.loop-u.im known.i3.result known.element-im-4.is
+    , at_bound known.loop-u.im known.i4.result known.element-im-5.is
+    )

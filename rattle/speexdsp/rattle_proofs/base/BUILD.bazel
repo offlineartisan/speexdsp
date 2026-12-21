@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "speexdsp_base",
+    deps = [
+        "//dsp_core",
+        "@rattle//library/std",
+    ],
+    visibility = ["//speexdsp:__subpackages__"],
+)
+
+rattle_test(
+    name = "speexdsp_base_test",
+    size = "small",
+    crate = ":speexdsp_base",
+)

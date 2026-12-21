@@ -1,0 +1,48 @@
+{
+  "slug": "speexdsp",
+  "rounds": 15,
+  "seed": 20261221,
+  "cpu": 0,
+  "summary": {
+    "end_to_end": {
+      "orig_us": 3774.3,
+      "rattle_opt_us": 2267.15,
+      "backport_us": 2582.18,
+      "rattle_speedup": 1.6647773636503982,
+      "backport_speedup": 1.4616719206252082,
+      "capture_pct": 79.0976346083668
+    },
+    "mdf_aec_16k": {
+      "orig_us": 1843.41,
+      "rattle_opt_us": 1233.15,
+      "backport_us": 1296.63,
+      "rattle_speedup": 1.4948789684953168,
+      "backport_speedup": 1.4216931584183614,
+      "capture_pct": 89.59787631501327
+    },
+    "preprocess_16k": {
+      "orig_us": 1024.73,
+      "rattle_opt_us": 745.15,
+      "backport_us": 890.84,
+      "rattle_speedup": 1.375199624236731,
+      "backport_speedup": 1.1502963495128193,
+      "capture_pct": 47.8896916803777
+    },
+    "resamp_16k_48k_q4": {
+      "orig_us": 192.63,
+      "rattle_opt_us": 60.79,
+      "backport_us": 91.93,
+      "rattle_speedup": 3.1687777594999176,
+      "backport_speedup": 2.0953986729032956,
+      "capture_pct": 76.38046116504853
+    },
+    "resamp_48k_44k1_q5": {
+      "orig_us": 722.28,
+      "rattle_opt_us": 203.18,
+      "backport_us": 276.56,
+      "rattle_speedup": 3.554877448567772,
+      "backport_speedup": 2.6116575065085335,
+      "capture_pct": 85.86399537661337
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "library": "speexdsp",
+  "upstream_repo": "https://github.com/xiph/speexdsp",
+  "upstream_commit": "7a15878",
+  "license": "BSD-3-Clause",
+  "regime": "B",
+  "format": "little-endian IEEE-754 f32 (resampler) and i16 (AEC + preprocessor)",
+  "kernels": [
+    {"name": "resamp_48k_to_44k1_q5", "in_rate": 48000, "out_rate": 44100, "quality": 5, "in_samples": 8192, "out_samples": 7527, "in_file": "inputs/resamp_in_8192.f32.bin", "golden_file": "golden/resamp_48k_to_44k1_q5.f32.bin"},
+    {"name": "resamp_16k_to_48k_q4", "in_rate": 16000, "out_rate": 48000, "quality": 4, "in_samples": 2048, "out_samples": 6144, "in_file": "inputs/resamp_in_8192.f32.bin", "golden_file": "golden/resamp_16k_to_48k_q4.f32.bin"},
+    {"name": "resamp_silence", "in_samples": 1024, "out_samples": 941, "golden_file": "golden/resamp_silence.f32.bin"},
+    {"name": "mdf_aec_16k", "sample_rate": 16000, "frame_size": 160, "filter_length": 1024, "frames": 100, "far_file": "inputs/aec_far_16k.i16.bin", "mic_file": "inputs/aec_mic_16k.i16.bin", "golden_file": "golden/aec_out_16k.i16.bin"},
+    {"name": "preprocess_16k", "sample_rate": 16000, "frame_size": 160, "frames": 100, "golden_file": "golden/preprocess_out_16k.i16.bin"}
+  ]
+}

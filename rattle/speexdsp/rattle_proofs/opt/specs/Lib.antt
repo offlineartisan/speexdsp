@@ -1,0 +1,29 @@
+-- Exact IEEE-754 binary32 and binary64 SIMD specifications for optimized `speexdsp` kernels.
+
+pub from Rattle.dsp_core.specs use clane_f32, clane_f64, cmul32, lane_f32, lane_f64
+from RattleIeee.Arithmetic use add, mul, sqrt, sub
+pub from RattleIeee.Float use Float, Format, binary32, binary64, canonical_nan, canonicalize
+
+abbrev pub mac32 : Float → Float → Float → Float
+mac32 acc x s = add binary32 acc (mul binary32 x s)
+
+abbrev pub mac64 : Float → Float → Float → Float
+mac64 acc x s = add binary64 acc (mul binary64 x s)
+
+abbrev pub cmul_acc_re32 : Float → Float → Float → Float → Float → Float
+cmul_acc_re32 ar xr xi yr yi = add binary32 ar (sub binary32 (mul binary32 xr yr) (mul binary32 xi yi))
+
+abbrev pub cmul_acc_im32 : Float → Float → Float → Float → Float → Float
+cmul_acc_im32 ai xr xi yr yi = add binary32 ai (add binary32 (mul binary32 xi yr) (mul binary32 xr yi))
+
+abbrev pub wcmul_conj_re32 : Float → Float → Float → Float → Float → Float
+wcmul_conj_re32 wt xr xi yr yi = mul binary32 wt (add binary32 (mul binary32 xr yr) (mul binary32 xi yi))
+
+abbrev pub wcmul_conj_im32 : Float → Float → Float → Float → Float → Float
+wcmul_conj_im32 wt xr nxi yr yi = mul binary32 wt (add binary32 (mul binary32 nxi yr) (mul binary32 xr yi))
+
+abbrev pub power32 : Float → Float → Float
+power32 xr xi = add binary32 (mul binary32 xr xr) (mul binary32 xi xi)
+
+abbrev pub sqrt64_spec : Float → Float
+sqrt64_spec x = sqrt binary64 x

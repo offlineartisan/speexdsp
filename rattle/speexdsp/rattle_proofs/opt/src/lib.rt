@@ -1,0 +1,1735 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized proved AVX2 SIMD (`f32x8` / `f32x4` / `f64x4`) kernels for `speexdsp`
+//! (Regime B exact `0 ULP` / `0 LSB` parity):
+//! - 8-output-wide `f32x8` transpose `resampler_basic_direct_single_opt`
+//! - 2-output-wide `f64x4` `resampler_basic_direct_double_opt`
+//! - 4-output-wide ILP `f32x4` `resampler_basic_interpolate_single_opt` (strength-reduced base)
+//! - 2-output-wide ILP `f64x4` `resampler_basic_interpolate_double_opt`
+//! - 8-complex-bin `f32x8` register-blocked `spectral_mul_accum_opt`
+//! - 8-complex-bin `f32x8` fused `weighted_spectral_mul_conj_accum_all_opt`
+//! - 8-complex-bin `f32x8` `power_spectrum_opt` & `power_spectrum_accum_opt`
+//! - 8-wide `f32x8` `mdf_inner_prod_opt` & proved `filter_dc_notch16_opt`
+//! - `f32x8` SoA KissFFT (`kf_bfly5_m1_32g_opt`, `kf_bfly2_soa_opt`, `kf_bfly4_soa_opt`,
+//!   `spx_fftr_n320_forward_opt`, `spx_fftr_n320_inverse_opt`)
+//! - 4-wide `f64x4::sqrt()` `preprocess_gain_pass_opt`
+
+use core::ops::{Add, Div, Mul, Sub};
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+use dsp_core::{add32, mul32, neg32, sub32};
+pub use dsp_core::cmul_f32x8;
+
+const HYPERGEOM_TABLE: [f32; 21] = [
+    0.82157, 1.02017, 1.20461, 1.37534, 1.53363, 1.68092, 1.81865, 1.94811, 2.07038, 2.18638,
+    2.29688, 2.40255, 2.50391, 2.60144, 2.69551, 2.78647, 2.87458, 2.96015, 3.04333, 3.12431,
+    3.20326,
+];
+
+#[inline(always)]
+fn div32(a: f32, b: f32) -> f32 { a.div(b) }
+
+#[inline(always)]
+fn add64(a: f64, b: f64) -> f64 { a.add(b) }
+#[inline(always)]
+fn sub64(a: f64, b: f64) -> f64 { a.sub(b) }
+#[inline(always)]
+fn mul64(a: f64, b: f64) -> f64 { a.mul(b) }
+#[inline(always)]
+fn div64(a: f64, b: f64) -> f64 { a.div(b) }
+
+#[inline(always)]
+fn f32_to_f64(x: f32) -> f64 {
+    f32x2::from_array([x, 0.0]).cast::<f64>().to_array()[0]
+}
+#[inline(always)]
+fn f64_to_f32(x: f64) -> f32 {
+    f64x2::from_array([x, 0.0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn u32_to_f32(x: u32) -> f32 {
+    u32x2::from_array([x, 0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn i16_to_f32(x: i16) -> f32 {
+    i32x2::from_array([x as i32, 0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn sqrt64(x: f64) -> f64 {
+    f64x2::from_array([x, 0.0]).sqrt().to_array()[0]
+}
+#[inline(always)]
+fn floor64(x: f64) -> f64 {
+    f64x2::from_array([x, 0.0]).floor().to_array()[0]
+}
+#[inline(always)]
+fn f32_to_i32(x: f32) -> i32 {
+    f32x2::from_array([x, 0.0]).cast::<i32>().to_array()[0]
+}
+
+// ============================================================================
+// Proved lane-exact IEEE-754 SIMD primitives (`opt/specs/Lib.antt`)
+// ============================================================================
+
+#[inline(always)]
+pub fn mac_f32x4(acc: f32x4, x: f32x4, s: f32x4) -> f32x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f32 result l
+            ≡ specs.mac32 (specs.lane_f32 acc l) (specs.lane_f32 x l) (specs.lane_f32 s l)
+    }
+{
+    let p = x * s;
+    let r = acc + p;
+    r
+}
+
+#[inline(always)]
+pub fn mac_f64x4(acc: f64x4, x: f64x4, s: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.mac64 (specs.lane_f64 acc l) (specs.lane_f64 x l) (specs.lane_f64 s l)
+    }
+{
+    let p = x * s;
+    let r = acc + p;
+    r
+}
+
+#[inline(always)]
+pub fn cmul_accum_f32x8(
+    ar: f32x8, ai: f32x8,
+    xr: f32x8, xi: f32x8,
+    yr: f32x8, yi: f32x8,
+) -> (f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l
+                ≡ specs.cmul_acc_re32 (specs.lane_f32 ar l)
+                                      (specs.lane_f32 xr l) (specs.lane_f32 xi l)
+                                      (specs.lane_f32 yr l) (specs.lane_f32 yi l))
+            × (specs.clane_f32 result.1 l
+                ≡ specs.cmul_acc_im32 (specs.lane_f32 ai l)
+                                      (specs.lane_f32 xr l) (specs.lane_f32 xi l)
+                                      (specs.lane_f32 yr l) (specs.lane_f32 yi l))
+    }
+{
+    let p0 = xr * yr;
+    let p1 = xi * yi;
+    let dr = p0 - p1;
+    let nr = ar + dr;
+    let q0 = xi * yr;
+    let q1 = xr * yi;
+    let di = q0 + q1;
+    let ni = ai + di;
+    (nr, ni)
+}
+
+#[inline(always)]
+pub fn wcmul_conj_f32x8(
+    wt: f32x8,
+    xr: f32x8, xi: f32x8, nxi: f32x8,
+    yr: f32x8, yi: f32x8,
+) -> (f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l
+                ≡ specs.wcmul_conj_re32 (specs.lane_f32 wt l)
+                                        (specs.lane_f32 xr l) (specs.lane_f32 xi l)
+                                        (specs.lane_f32 yr l) (specs.lane_f32 yi l))
+            × (specs.clane_f32 result.1 l
+                ≡ specs.wcmul_conj_im32 (specs.lane_f32 wt l)
+                                        (specs.lane_f32 xr l) (specs.lane_f32 nxi l)
+                                        (specs.lane_f32 yr l) (specs.lane_f32 yi l))
+    }
+{
+    let p0 = xr * yr;
+    let p1 = xi * yi;
+    let dr = p0 + p1;
+    let pr = wt * dr;
+    let q0 = nxi * yr;
+    let q1 = xr * yi;
+    let di = q0 + q1;
+    let pi = wt * di;
+    (pr, pi)
+}
+
+#[inline(always)]
+pub fn power_spec_f32x8(xr: f32x8, xi: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.power32 (specs.lane_f32 xr l) (specs.lane_f32 xi l)
+    }
+{
+    let r2 = xr * xr;
+    let i2 = xi * xi;
+    let s = r2 + i2;
+    s
+}
+
+#[inline(always)]
+pub fn sqrt_f64x4(v: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l ≡ specs.sqrt64_spec (specs.lane_f64 v l)
+    }
+{
+    v.sqrt()
+}
+
+#[inline(always)]
+fn cubic_coef(frac: f32) -> (f32, f32, f32, f32) {
+    let i0 = add32(mul32(-0.16667, frac), mul32(mul32(mul32(0.16667, frac), frac), frac));
+    let i1 = sub32(
+        add32(frac, mul32(mul32(0.5, frac), frac)),
+        mul32(mul32(mul32(0.5, frac), frac), frac),
+    );
+    let i3 = sub32(
+        add32(mul32(-0.33333, frac), mul32(mul32(0.5, frac), frac)),
+        mul32(mul32(mul32(0.16667, frac), frac), frac),
+    );
+    let i2 = f64_to_f32(sub64(sub64(sub64(1.0, f32_to_f64(i0)), f32_to_f64(i1)), f32_to_f64(i3)));
+    (i0, i1, i2, i3)
+}
+
+#[inline(always)]
+fn cubic_dot_f32(frac: f32, acc: f32x4) -> f32 {
+    let a = acc.to_array();
+    let (i0, i1, i2, i3) = cubic_coef(frac);
+    add32(
+        add32(add32(mul32(i0, a[0]), mul32(i1, a[1])), mul32(i2, a[2])),
+        mul32(i3, a[3]),
+    )
+}
+
+#[inline(always)]
+fn cubic_dot_f64(frac: f32, acc: f64x4) -> f32 {
+    let a = acc.to_array();
+    let (i0, i1, i2, i3) = cubic_coef(frac);
+    f64_to_f32(add64(
+        add64(
+            add64(mul64(f32_to_f64(i0), a[0]), mul64(f32_to_f64(i1), a[1])),
+            mul64(f32_to_f64(i2), a[2]),
+        ),
+        mul64(f32_to_f64(i3), a[3]),
+    ))
+}
+
+#[inline(always)]
+fn step_phase(ls: usize, sfn: u32, int_advance: usize, frac_advance: u32, den_rate: u32) -> (usize, u32)
+    requires {
+        (1 ≤ den_rate)
+        × (frac_advance < den_rate)
+        × (sfn < den_rate)
+        × (ls < 1000000000)
+        × (int_advance < 1000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result.1 < den_rate)
+        × (result.0 ≤ ls + int_advance + 1)
+    }
+{
+    let nls = ls + int_advance;
+    let nsfn = sfn + frac_advance;
+    if nsfn >= den_rate {
+        (nls + 1, nsfn - den_rate)
+    } else {
+        (nls, nsfn)
+    }
+}
+
+#[inline(always)]
+fn deinterleave_8cpx(x: &[f32], off: usize) -> (f32x8, f32x8)
+    requires { off + 16 ≤ length x.now }
+{
+    let lo = unsafe { f32x8::from_slice_unchecked(x.split_at(off).1) }.to_array();
+    let hi = unsafe { f32x8::from_slice_unchecked(x.split_at(off + 8).1) }.to_array();
+    let re = f32x8::from_array([lo[0], lo[2], lo[4], lo[6], hi[0], hi[2], hi[4], hi[6]]);
+    let im = f32x8::from_array([lo[1], lo[3], lo[5], lo[7], hi[1], hi[3], hi[5], hi[7]]);
+    (re, im)
+}
+
+#[inline(always)]
+fn interleave_store_8cpx(dst: &mut [f32], off: usize, re: f32x8, im: f32x8)
+    requires { off + 16 ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let r = re.to_array();
+    let m = im.to_array();
+    let lo = f32x8::from_array([r[0], m[0], r[1], m[1], r[2], m[2], r[3], m[3]]);
+    let hi = f32x8::from_array([r[4], m[4], r[5], m[5], r[6], m[6], r[7], m[7]]);
+    unsafe { lo.copy_to_slice_unchecked(dst.split_at_mut(off).1) };
+    unsafe { hi.copy_to_slice_unchecked(dst.split_at_mut(off + 8).1) };
+}
+
+// ============================================================================
+// 1. Resampler `direct_single`: 8-output-wide `f32x8` transpose (exact 0 ULP)
+// ============================================================================
+
+#[inline(always)]
+fn direct_single_8out(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    off0: usize, off1: usize, off2: usize, off3: usize,
+    off4: usize, off5: usize, off6: usize, off7: usize,
+    ls0: usize, ls1: usize, ls2: usize, ls3: usize,
+    ls4: usize, ls5: usize, ls6: usize, ls7: usize,
+) -> [f32; 8]
+    requires {
+        (off0 + filt_len ≤ length sinc_table.now)
+        × (off1 + filt_len ≤ length sinc_table.now)
+        × (off2 + filt_len ≤ length sinc_table.now)
+        × (off3 + filt_len ≤ length sinc_table.now)
+        × (off4 + filt_len ≤ length sinc_table.now)
+        × (off5 + filt_len ≤ length sinc_table.now)
+        × (off6 + filt_len ≤ length sinc_table.now)
+        × (off7 + filt_len ≤ length sinc_table.now)
+        × (ls0 + filt_len ≤ length mem.now)
+        × (ls1 + filt_len ≤ length mem.now)
+        × (ls2 + filt_len ≤ length mem.now)
+        × (ls3 + filt_len ≤ length mem.now)
+        × (ls4 + filt_len ≤ length mem.now)
+        × (ls5 + filt_len ≤ length mem.now)
+        × (ls6 + filt_len ≤ length mem.now)
+        × (ls7 + filt_len ≤ length mem.now)
+    }
+{
+    let mut acc = f32x8::splat(0.0);
+    let mut j: usize = 0;
+    while j + 4 <= filt_len {
+        let p0 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off0 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls0 + j).1) }).to_array();
+        let p1 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off1 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls1 + j).1) }).to_array();
+        let p2 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off2 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls2 + j).1) }).to_array();
+        let p3 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off3 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls3 + j).1) }).to_array();
+        let p4 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off4 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls4 + j).1) }).to_array();
+        let p5 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off5 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls5 + j).1) }).to_array();
+        let p6 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off6 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls6 + j).1) }).to_array();
+        let p7 = (unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(off7 + j).1) }
+            * unsafe { f32x4::from_slice_unchecked(mem.split_at(ls7 + j).1) }).to_array();
+        let c0 = f32x8::from_array([p0[0], p1[0], p2[0], p3[0], p4[0], p5[0], p6[0], p7[0]]);
+        let c1 = f32x8::from_array([p0[1], p1[1], p2[1], p3[1], p4[1], p5[1], p6[1], p7[1]]);
+        let c2 = f32x8::from_array([p0[2], p1[2], p2[2], p3[2], p4[2], p5[2], p6[2], p7[2]]);
+        let c3 = f32x8::from_array([p0[3], p1[3], p2[3], p3[3], p4[3], p5[3], p6[3], p7[3]]);
+        acc = (((acc + c0) + c1) + c2) + c3;
+        j += 4;
+    }
+    let mut jt: usize = j;
+    while jt < filt_len {
+        let s_v = f32x8::from_array([
+            sinc_table[off0 + jt], sinc_table[off1 + jt], sinc_table[off2 + jt], sinc_table[off3 + jt],
+            sinc_table[off4 + jt], sinc_table[off5 + jt], sinc_table[off6 + jt], sinc_table[off7 + jt],
+        ]);
+        let m_v = f32x8::from_array([
+            mem[ls0 + jt], mem[ls1 + jt], mem[ls2 + jt], mem[ls3 + jt],
+            mem[ls4 + jt], mem[ls5 + jt], mem[ls6 + jt], mem[ls7 + jt],
+        ]);
+        acc = acc + s_v * m_v;
+        jt += 1;
+    }
+    acc.to_array()
+}
+
+pub fn resampler_basic_direct_single_opt(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let mut out_sample: usize = 0;
+    let max_step8 = 8 * (int_advance + 1);
+    while ls + max_step8 <= in_len && out_sample + 8 <= out_len {
+        let ls0 = ls; let sfn0 = sfn;
+        let (ls1, sfn1) = step_phase(ls0, sfn0, int_advance, frac_advance, den_rate);
+        let (ls2, sfn2) = step_phase(ls1, sfn1, int_advance, frac_advance, den_rate);
+        let (ls3, sfn3) = step_phase(ls2, sfn2, int_advance, frac_advance, den_rate);
+        let (ls4, sfn4) = step_phase(ls3, sfn3, int_advance, frac_advance, den_rate);
+        let (ls5, sfn5) = step_phase(ls4, sfn4, int_advance, frac_advance, den_rate);
+        let (ls6, sfn6) = step_phase(ls5, sfn5, int_advance, frac_advance, den_rate);
+        let (ls7, sfn7) = step_phase(ls6, sfn6, int_advance, frac_advance, den_rate);
+        let (nls, nsfn) = step_phase(ls7, sfn7, int_advance, frac_advance, den_rate);
+        let res = direct_single_8out(
+            filt_len, sinc_table, mem,
+            (sfn0 as usize) * filt_len, (sfn1 as usize) * filt_len,
+            (sfn2 as usize) * filt_len, (sfn3 as usize) * filt_len,
+            (sfn4 as usize) * filt_len, (sfn5 as usize) * filt_len,
+            (sfn6 as usize) * filt_len, (sfn7 as usize) * filt_len,
+            ls0, ls1, ls2, ls3, ls4, ls5, ls6, ls7,
+        );
+        if out_stride == 1 {
+            let rv = f32x8::from_array(res);
+            unsafe { rv.copy_to_slice_unchecked(out.split_at_mut(out_sample).1) };
+        } else {
+            let mut k: usize = 0;
+            while k < 8 {
+                out[out_stride * (out_sample + k)] = res[k];
+                k += 1;
+            }
+        }
+        out_sample += 8;
+        ls = nls;
+        sfn = nsfn;
+    }
+    let mut out_t: usize = out_sample;
+    let mut ls_t: usize = ls;
+    let mut sfn_t: u32 = sfn;
+    while ls_t < in_len && out_t < out_len {
+        let s_off = (sfn_t as usize) * filt_len;
+        let mut sum: f32 = 0.0;
+        let mut j: usize = 0;
+        while j < filt_len {
+            sum = add32(sum, mul32(sinc_table[s_off + j], mem[ls_t + j]));
+            j += 1;
+        }
+        out[out_stride * out_t] = sum;
+        out_t += 1;
+        let (nls, nsfn) = step_phase(ls_t, sfn_t, int_advance, frac_advance, den_rate);
+        ls_t = nls;
+        sfn_t = nsfn;
+    }
+    state[0] = ls_t as u32;
+    state[1] = sfn_t;
+    out_t
+}
+
+// ============================================================================
+// 2. Resampler `direct_double`: `f64x4` SIMD 4-lane accumulator (`0 ULP`)
+// ============================================================================
+
+pub fn resampler_basic_direct_double_opt(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (4 ≤ filt_len)
+        × (filt_len % 4 ≡ 0)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let s_off = (sfn as usize) * filt_len;
+        let mut acc = f64x4::splat(0.0);
+        let mut j: usize = 0;
+        while j + 4 <= filt_len {
+            let sv = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(s_off + j).1) };
+            let mv = unsafe { f32x4::from_slice_unchecked(mem.split_at(ls + j).1) };
+            let prod64 = (sv * mv).cast::<f64>();
+            acc = acc + prod64;
+            j += 4;
+        }
+        let a = acc.to_array();
+        let sum = add64(add64(add64(a[0], a[1]), a[2]), a[3]);
+        out[out_stride * out_sample] = f64_to_f32(sum);
+        out_sample += 1;
+        let (nls, nsfn) = step_phase(ls, sfn, int_advance, frac_advance, den_rate);
+        ls = nls;
+        sfn = nsfn;
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+// ============================================================================
+// 3. Resampler `interpolate_single`: 4-output ILP `f32x4` + strength reduction
+// ============================================================================
+
+#[inline(always)]
+fn interp_single_4out(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    ls0: usize, ls1: usize, ls2: usize, ls3: usize,
+    off0: usize, off1: usize, off2: usize, off3: usize,
+) -> (f32x4, f32x4, f32x4, f32x4)
+    requires {
+        (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (off0 < oversample)
+        × (off1 < oversample)
+        × (off2 < oversample)
+        × (off3 < oversample)
+        × (ls0 + filt_len ≤ length mem.now)
+        × (ls1 + filt_len ≤ length mem.now)
+        × (ls2 + filt_len ≤ length mem.now)
+        × (ls3 + filt_len ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+    }
+{
+    let mut acc0 = f32x4::splat(0.0);
+    let mut acc1 = f32x4::splat(0.0);
+    let mut acc2 = f32x4::splat(0.0);
+    let mut acc3 = f32x4::splat(0.0);
+    let mut b0 = 2 + oversample - off0;
+    let mut b1 = 2 + oversample - off1;
+    let mut b2 = 2 + oversample - off2;
+    let mut b3 = 2 + oversample - off3;
+    let mut j: usize = 0;
+    while j < filt_len {
+        let s0 = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b0).1) };
+        let s1 = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b1).1) };
+        let s2 = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b2).1) };
+        let s3 = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b3).1) };
+        acc0 = mac_f32x4(acc0, f32x4::splat(mem[ls0 + j]), s0);
+        acc1 = mac_f32x4(acc1, f32x4::splat(mem[ls1 + j]), s1);
+        acc2 = mac_f32x4(acc2, f32x4::splat(mem[ls2 + j]), s2);
+        acc3 = mac_f32x4(acc3, f32x4::splat(mem[ls3 + j]), s3);
+        b0 += oversample;
+        b1 += oversample;
+        b2 += oversample;
+        b3 += oversample;
+        j += 1;
+    }
+    (acc0, acc1, acc2, acc3)
+}
+
+#[inline(always)]
+fn store_strided4(out: &mut [f32], out_sample: usize, out_stride: usize, out_len: usize, ys: [f32; 4])
+    requires {
+        (1 ≤ out_stride)
+        × (out_sample + 4 ≤ out_len)
+        × (out_len * out_stride ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    out[out_stride * out_sample] = ys[0];
+    out[out_stride * (out_sample + 1)] = ys[1];
+    out[out_stride * (out_sample + 2)] = ys[2];
+    out[out_stride * (out_sample + 3)] = ys[3];
+}
+
+pub fn resampler_basic_interpolate_single_opt(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let os_u32: u32 = oversample as u32;
+    let den_f = u32_to_f32(den_rate);
+    let mut out_sample: usize = 0;
+    let max_step4 = 4 * (int_advance + 1);
+    while ls + max_step4 <= in_len && out_sample + 4 <= out_len {
+        let ls0 = ls; let sfn0 = sfn;
+        let (ls1, sfn1) = step_phase(ls0, sfn0, int_advance, frac_advance, den_rate);
+        let (ls2, sfn2) = step_phase(ls1, sfn1, int_advance, frac_advance, den_rate);
+        let (ls3, sfn3) = step_phase(ls2, sfn2, int_advance, frac_advance, den_rate);
+        let (nls, nsfn) = step_phase(ls3, sfn3, int_advance, frac_advance, den_rate);
+
+        let p0 = sfn0 * os_u32; let off0 = (p0 / den_rate) as usize;
+        let p1 = sfn1 * os_u32; let off1 = (p1 / den_rate) as usize;
+        let p2 = sfn2 * os_u32; let off2 = (p2 / den_rate) as usize;
+        let p3 = sfn3 * os_u32; let off3 = (p3 / den_rate) as usize;
+
+        let (acc0, acc1, acc2, acc3) = interp_single_4out(
+            filt_len, oversample, sinc_table, mem,
+            ls0, ls1, ls2, ls3, off0, off1, off2, off3,
+        );
+        let y0 = cubic_dot_f32(div32(u32_to_f32(p0 % den_rate), den_f), acc0);
+        let y1 = cubic_dot_f32(div32(u32_to_f32(p1 % den_rate), den_f), acc1);
+        let y2 = cubic_dot_f32(div32(u32_to_f32(p2 % den_rate), den_f), acc2);
+        let y3 = cubic_dot_f32(div32(u32_to_f32(p3 % den_rate), den_f), acc3);
+        if out_stride == 1 {
+            let yv = f32x4::from_array([y0, y1, y2, y3]);
+            unsafe { yv.copy_to_slice_unchecked(out.split_at_mut(out_sample).1) };
+        } else {
+            store_strided4(out, out_sample, out_stride, out_len, [y0, y1, y2, y3]);
+        }
+        out_sample += 4;
+        ls = nls;
+        sfn = nsfn;
+    }
+    let mut out_t: usize = out_sample;
+    let mut ls_t: usize = ls;
+    let mut sfn_t: u32 = sfn;
+    while ls_t < in_len && out_t < out_len {
+        let prod = sfn_t * os_u32;
+        let offset = (prod / den_rate) as usize;
+        let frac = div32(u32_to_f32(prod % den_rate), den_f);
+        let mut acc = f32x4::splat(0.0);
+        let mut b = 2 + oversample - offset;
+        let mut j: usize = 0;
+        while j < filt_len {
+            let sv = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b).1) };
+            acc = mac_f32x4(acc, f32x4::splat(mem[ls_t + j]), sv);
+            b += oversample;
+            j += 1;
+        }
+        out[out_stride * out_t] = cubic_dot_f32(frac, acc);
+        out_t += 1;
+        let (nls, nsfn) = step_phase(ls_t, sfn_t, int_advance, frac_advance, den_rate);
+        ls_t = nls;
+        sfn_t = nsfn;
+    }
+    state[0] = ls_t as u32;
+    state[1] = sfn_t;
+    out_t
+}
+
+// ============================================================================
+// 4. Resampler `interpolate_double`: `f64x4` SIMD (`0 ULP`)
+// ============================================================================
+
+pub fn resampler_basic_interpolate_double_opt(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let os_u32: u32 = oversample as u32;
+    let den_f = u32_to_f32(den_rate);
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let prod = sfn * os_u32;
+        let offset = (prod / den_rate) as usize;
+        let frac = div32(u32_to_f32(prod % den_rate), den_f);
+        let mut acc = f64x4::splat(0.0);
+        let mut b = 2 + oversample - offset;
+        let mut j: usize = 0;
+        while j < filt_len {
+            let sv = unsafe { f32x4::from_slice_unchecked(sinc_table.split_at(b).1) }.cast::<f64>();
+            acc = mac_f64x4(acc, f64x4::splat(f32_to_f64(mem[ls + j])), sv);
+            b += oversample;
+            j += 1;
+        }
+        out[out_stride * out_sample] = cubic_dot_f64(frac, acc);
+        out_sample += 1;
+        let (nls, nsfn) = step_phase(ls, sfn, int_advance, frac_advance, den_rate);
+        ls = nls;
+        sfn = nsfn;
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+// ============================================================================
+// 5. MDF AEC `spectral_mul_accum`: 8-complex-bin `f32x8` register-blocked
+// ============================================================================
+
+pub fn spectral_mul_accum_opt(
+    x: &[f32],
+    y: &[f32],
+    acc: &mut [f32],
+    n: usize,
+    m: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (m * n ≤ length x.now)
+        × (m * n ≤ length y.now)
+        × (n ≤ length acc.old)
+    }
+    ensures { length acc.new ≡ length acc.old }
+{
+    let mut dc: f32 = 0.0;
+    let mut nyq: f32 = 0.0;
+    let mut jd: usize = 0;
+    while jd < m {
+        let base = jd * n;
+        dc = add32(dc, mul32(x[base], y[base]));
+        nyq = add32(nyq, mul32(x[base + n - 1], y[base + n - 1]));
+        jd += 1;
+    }
+    acc[0] = dc;
+    acc[n - 1] = nyq;
+
+    let mut i: usize = 1;
+    while i + 16 <= n {
+        let mut ar = f32x8::splat(0.0);
+        let mut ai = f32x8::splat(0.0);
+        let mut j: usize = 0;
+        while j < m {
+            let off = j * n + i;
+            let (xr, xi) = deinterleave_8cpx(x, off);
+            let (yr, yi) = deinterleave_8cpx(y, off);
+            let (nr, ni) = cmul_accum_f32x8(ar, ai, xr, xi, yr, yi);
+            ar = nr;
+            ai = ni;
+            j += 1;
+        }
+        interleave_store_8cpx(acc, i, ar, ai);
+        i += 16;
+    }
+
+    let mut it: usize = i;
+    while it + 1 < n {
+        let mut sr: f32 = 0.0;
+        let mut si: f32 = 0.0;
+        let mut jt: usize = 0;
+        while jt < m {
+            let off = jt * n + it;
+            let xr = x[off]; let xi = x[off + 1];
+            let yr = y[off]; let yi = y[off + 1];
+            sr = add32(sr, sub32(mul32(xr, yr), mul32(xi, yi)));
+            si = add32(si, add32(mul32(xi, yr), mul32(xr, yi)));
+            jt += 1;
+        }
+        acc[it] = sr;
+        acc[it + 1] = si;
+        it += 2;
+    }
+}
+
+// ============================================================================
+// 6. MDF AEC `weighted_spectral_mul_conj` & fused `accum_all`: `f32x8`
+// ============================================================================
+
+pub fn weighted_spectral_mul_conj_opt(
+    w: &[f32],
+    p: f32,
+    x: &[f32],
+    y: &[f32],
+    prod: &mut [f32],
+    n: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length w.now)
+        × (n ≤ length x.now)
+        × (n ≤ length y.now)
+        × (n ≤ length prod.old)
+    }
+    ensures { length prod.new ≡ length prod.old }
+{
+    let pv = f32x8::splat(p);
+    let neg1 = f32x8::splat(-1.0);
+    prod[0] = mul32(mul32(p, w[0]), mul32(x[0], y[0]));
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 16 <= n {
+        let wv = unsafe { f32x8::from_slice_unchecked(w.split_at(j).1) };
+        let wt = pv * wv;
+        let (xr, xi) = deinterleave_8cpx(x, i);
+        let (yr, yi) = deinterleave_8cpx(y, i);
+        let nxi = xi * neg1;
+        let (pr, pi) = wcmul_conj_f32x8(wt, xr, xi, nxi, yr, yi);
+        interleave_store_8cpx(prod, i, pr, pi);
+        i += 16;
+        j += 8;
+    }
+    let mut it: usize = i;
+    let mut jt: usize = j;
+    while it + 1 < n {
+        let wt = mul32(p, w[jt]);
+        let xr = x[it]; let xi = x[it + 1];
+        let yr = y[it]; let yi = y[it + 1];
+        prod[it] = mul32(wt, add32(mul32(xr, yr), mul32(xi, yi)));
+        prod[it + 1] = mul32(wt, add32(mul32(neg32(xi), yr), mul32(xr, yi)));
+        it += 2;
+        jt += 1;
+    }
+    prod[n - 1] = mul32(mul32(p, w[jt]), mul32(x[n - 1], y[n - 1]));
+}
+
+pub fn weighted_spectral_mul_conj_accum_all_opt(
+    power_1: &[f32],
+    prop: &[f32],
+    x_freq: &[f32],
+    e_freq: &[f32],
+    w_weights: &mut [f32],
+    n: usize,
+    m: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length power_1.now)
+        × (m ≤ length prop.now)
+        × ((m + 1) * n ≤ length x_freq.now)
+        × (n ≤ length e_freq.now)
+        × (m * n ≤ length w_weights.old)
+    }
+    ensures { length w_weights.new ≡ length w_weights.old }
+{
+    let neg1 = f32x8::splat(-1.0);
+    let mut blk: usize = m;
+    while blk > 0 {
+        blk -= 1;
+        let p = prop[blk];
+        let pv = f32x8::splat(p);
+        let xbase = (blk + 1) * n;
+        let wbase = blk * n;
+        w_weights[wbase] = add32(
+            w_weights[wbase],
+            mul32(mul32(p, power_1[0]), mul32(x_freq[xbase], e_freq[0])),
+        );
+        let mut i: usize = 1;
+        let mut j: usize = 1;
+        while i + 16 <= n {
+            let wv = unsafe { f32x8::from_slice_unchecked(power_1.split_at(j).1) };
+            let wt = pv * wv;
+            let (xr, xi) = deinterleave_8cpx(x_freq, xbase + i);
+            let (yr, yi) = deinterleave_8cpx(e_freq, i);
+            let nxi = xi * neg1;
+            let (pr, pi) = wcmul_conj_f32x8(wt, xr, xi, nxi, yr, yi);
+            let (wr, wi) = deinterleave_8cpx(w_weights, wbase + i);
+            interleave_store_8cpx(w_weights, wbase + i, wr + pr, wi + pi);
+            i += 16;
+            j += 8;
+        }
+        let mut it: usize = i;
+        let mut jt: usize = j;
+        while it + 1 < n {
+            let wt = mul32(p, power_1[jt]);
+            let xr = x_freq[xbase + it]; let xi = x_freq[xbase + it + 1];
+            let yr = e_freq[it]; let yi = e_freq[it + 1];
+            let pr = mul32(wt, add32(mul32(xr, yr), mul32(xi, yi)));
+            let pi = mul32(wt, add32(mul32(neg32(xi), yr), mul32(xr, yi)));
+            w_weights[wbase + it] = add32(w_weights[wbase + it], pr);
+            w_weights[wbase + it + 1] = add32(w_weights[wbase + it + 1], pi);
+            it += 2;
+            jt += 1;
+        }
+        w_weights[wbase + n - 1] = add32(
+            w_weights[wbase + n - 1],
+            mul32(mul32(p, power_1[jt]), mul32(x_freq[xbase + n - 1], e_freq[n - 1])),
+        );
+    }
+}
+
+// ============================================================================
+// 7 & 8. `power_spectrum` & `power_spectrum_accum`: 8-complex-bin `f32x8`
+// ============================================================================
+
+pub fn power_spectrum_opt(x: &[f32], ps: &mut [f32], n: usize)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n ≤ length x.now)
+        × (n / 2 + 1 ≤ length ps.old)
+    }
+    ensures { length ps.new ≡ length ps.old }
+{
+    ps[0] = mul32(x[0], x[0]);
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 16 <= n {
+        let (xr, xi) = deinterleave_8cpx(x, i);
+        let pv = power_spec_f32x8(xr, xi);
+        unsafe { pv.copy_to_slice_unchecked(ps.split_at_mut(j).1) };
+        i += 16;
+        j += 8;
+    }
+    let mut it: usize = i;
+    let mut jt: usize = j;
+    while it + 1 < n {
+        ps[jt] = add32(mul32(x[it], x[it]), mul32(x[it + 1], x[it + 1]));
+        it += 2;
+        jt += 1;
+    }
+    ps[jt] = mul32(x[n - 1], x[n - 1]);
+}
+
+pub fn power_spectrum_accum_opt(x: &[f32], ps: &mut [f32], n: usize)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n ≤ length x.now)
+        × (n / 2 + 1 ≤ length ps.old)
+    }
+    ensures { length ps.new ≡ length ps.old }
+{
+    ps[0] = add32(ps[0], mul32(x[0], x[0]));
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 16 <= n {
+        let (xr, xi) = deinterleave_8cpx(x, i);
+        let pv = power_spec_f32x8(xr, xi);
+        let old = unsafe { f32x8::from_slice_unchecked(ps.split_at(j).1) };
+        let res = old + pv;
+        unsafe { res.copy_to_slice_unchecked(ps.split_at_mut(j).1) };
+        i += 16;
+        j += 8;
+    }
+    let mut it: usize = i;
+    let mut jt: usize = j;
+    while it + 1 < n {
+        ps[jt] = add32(ps[jt], add32(mul32(x[it], x[it]), mul32(x[it + 1], x[it + 1])));
+        it += 2;
+        jt += 1;
+    }
+    ps[jt] = add32(ps[jt], mul32(x[n - 1], x[n - 1]));
+}
+
+// ============================================================================
+// 9 & 10. `mdf_inner_prod` (`f32x8` prod) & `filter_dc_notch16`
+// ============================================================================
+
+pub fn mdf_inner_prod_opt(x: &[f32], y: &[f32], len: usize) -> f32
+    requires {
+        (len ≤ length x.now)
+        × (len ≤ length y.now)
+    }
+{
+    let mut sum: f32 = 0.0;
+    let mut k: usize = 0;
+    while k + 8 <= len {
+        let xv = unsafe { f32x8::from_slice_unchecked(x.split_at(k).1) };
+        let yv = unsafe { f32x8::from_slice_unchecked(y.split_at(k).1) };
+        let p = (xv * yv).to_array();
+        sum = add32(sum, add32(add32(0.0, p[0]), p[1]));
+        sum = add32(sum, add32(add32(0.0, p[2]), p[3]));
+        sum = add32(sum, add32(add32(0.0, p[4]), p[5]));
+        sum = add32(sum, add32(add32(0.0, p[6]), p[7]));
+        k += 8;
+    }
+    let mut kt: usize = k;
+    while kt + 2 <= len {
+        let mut part: f32 = 0.0;
+        part = add32(part, mul32(x[kt], y[kt]));
+        part = add32(part, mul32(x[kt + 1], y[kt + 1]));
+        sum = add32(sum, part);
+        kt += 2;
+    }
+    sum
+}
+
+pub fn filter_dc_notch16_opt(
+    input: &[i16],
+    radius: f32,
+    out: &mut [f32],
+    mem: &mut [f32],
+    stride: usize,
+    len: usize,
+)
+    requires {
+        (1 ≤ stride)
+        × (len * stride ≤ length input.now)
+        × (len ≤ length out.old)
+        × (2 ≤ length mem.old)
+    }
+    ensures {
+        (length out.new ≡ length out.old)
+        × (length mem.new ≡ length mem.old)
+    }
+{
+    let one_m_r = f32_to_f64(sub32(1.0, radius));
+    let den2 = f64_to_f32(add64(
+        f32_to_f64(mul32(radius, radius)),
+        mul64(mul64(0.7, one_m_r), one_m_r),
+    ));
+    let mut m0 = mem[0];
+    let mut m1 = mem[1];
+    let mut i: usize = 0;
+    while i < len {
+        let vin = i16_to_f32(input[i * stride]);
+        let vout = add32(m0, vin);
+        m0 = add32(m1, mul32(2.0, add32(neg32(vin), mul32(radius, vout))));
+        m1 = sub32(vin, mul32(den2, vout));
+        out[i] = mul32(radius, vout);
+        i += 1;
+    }
+    mem[0] = m0;
+    mem[1] = m1;
+}
+
+// ============================================================================
+// 11-15. AVX2 `f32x8` SoA KissFFT (`n = 320`, `ncfft = 160`, exact 0 ULP)
+// ============================================================================
+
+#[inline(always)]
+fn store5_contig(arr: &mut [f32], idx: usize, v0: f32, v1: f32, v2: f32, v3: f32, v4: f32)
+    requires { idx + 5 ≤ length arr.old }
+    ensures { length arr.new ≡ length arr.old }
+{
+    let v = f32x4::from_array([v0, v1, v2, v3]);
+    unsafe { v.copy_to_slice_unchecked(arr.split_at_mut(idx).1) };
+    arr[idx + 4] = v4;
+}
+
+#[inline(always)]
+fn kf_bfly5_m1_32g_opt(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+)
+    requires {
+        (160 ≤ length re.old)
+        × (160 ≤ length im.old)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let t0r = f32x8::splat(tw_re[0]);
+    let t0i = f32x8::splat(tw_im[0]);
+    let yar = f32x8::splat(tw_re[32]);
+    let yai = f32x8::splat(tw_im[32]);
+    let ybr = f32x8::splat(tw_re[64]);
+    let ybi = f32x8::splat(tw_im[64]);
+    let neg1 = f32x8::splat(-1.0);
+
+    let mut g: usize = 0;
+    while g + 8 <= 32 {
+        let b = g * 5;
+        let s0r = f32x8::from_array([re[b], re[b + 5], re[b + 10], re[b + 15], re[b + 20], re[b + 25], re[b + 30], re[b + 35]]);
+        let s0i = f32x8::from_array([im[b], im[b + 5], im[b + 10], im[b + 15], im[b + 20], im[b + 25], im[b + 30], im[b + 35]]);
+        let f1r = f32x8::from_array([re[b + 1], re[b + 6], re[b + 11], re[b + 16], re[b + 21], re[b + 26], re[b + 31], re[b + 36]]);
+        let f1i = f32x8::from_array([im[b + 1], im[b + 6], im[b + 11], im[b + 16], im[b + 21], im[b + 26], im[b + 31], im[b + 36]]);
+        let f2r = f32x8::from_array([re[b + 2], re[b + 7], re[b + 12], re[b + 17], re[b + 22], re[b + 27], re[b + 32], re[b + 37]]);
+        let f2i = f32x8::from_array([im[b + 2], im[b + 7], im[b + 12], im[b + 17], im[b + 22], im[b + 27], im[b + 32], im[b + 37]]);
+        let f3r = f32x8::from_array([re[b + 3], re[b + 8], re[b + 13], re[b + 18], re[b + 23], re[b + 28], re[b + 33], re[b + 38]]);
+        let f3i = f32x8::from_array([im[b + 3], im[b + 8], im[b + 13], im[b + 18], im[b + 23], im[b + 28], im[b + 33], im[b + 38]]);
+        let f4r = f32x8::from_array([re[b + 4], re[b + 9], re[b + 14], re[b + 19], re[b + 24], re[b + 29], re[b + 34], re[b + 39]]);
+        let f4i = f32x8::from_array([im[b + 4], im[b + 9], im[b + 14], im[b + 19], im[b + 24], im[b + 29], im[b + 34], im[b + 39]]);
+
+        let (s1r, s1i) = cmul_f32x8(f1r, f1i, t0r, t0i);
+        let (s2r, s2i) = cmul_f32x8(f2r, f2i, t0r, t0i);
+        let (s3r, s3i) = cmul_f32x8(f3r, f3i, t0r, t0i);
+        let (s4r, s4i) = cmul_f32x8(f4r, f4i, t0r, t0i);
+
+        let s7r = s1r + s4r; let s7i = s1i + s4i;
+        let s10r = s1r - s4r; let s10i = s1i - s4i;
+        let s8r = s2r + s3r; let s8i = s2i + s3i;
+        let s9r = s2r - s3r; let s9i = s2i - s3i;
+
+        let o0r = (s0r + (s7r + s8r)).to_array();
+        let o0i = (s0i + (s7i + s8i)).to_array();
+
+        let s5r = (s0r + s7r * yar) + s8r * ybr;
+        let s5i = (s0i + s7i * yar) + s8i * ybr;
+        let s6r = s10i * yai + s9i * ybi;
+        let s6i = (s10r * yai) * neg1 - s9r * ybi;
+
+        let o1r = (s5r - s6r).to_array();
+        let o1i = (s5i - s6i).to_array();
+        let o4r = (s5r + s6r).to_array();
+        let o4i = (s5i + s6i).to_array();
+
+        let s11r = (s0r + s7r * ybr) + s8r * yar;
+        let s11i = (s0i + s7i * ybr) + s8i * yar;
+        let s12r = (s10i * ybi) * neg1 + s9i * yai;
+        let s12i = s10r * ybi - s9r * yai;
+
+        let o2r = (s11r + s12r).to_array();
+        let o2i = (s11i + s12i).to_array();
+        let o3r = (s11r - s12r).to_array();
+        let o3i = (s11i - s12i).to_array();
+
+        let mut k: usize = 0;
+        while k < 8 {
+            let idx = b + k * 5;
+            store5_contig(re, idx, o0r[k], o1r[k], o2r[k], o3r[k], o4r[k]);
+            store5_contig(im, idx, o0i[k], o1i[k], o2i[k], o3i[k], o4i[k]);
+            k += 1;
+        }
+        g += 8;
+    }
+}
+
+#[inline(always)]
+fn kf_bfly2_m5_16g_opt(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+)
+    requires {
+        (160 ≤ length re.old)
+        × (160 ≤ length im.old)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let twr_v = f32x4::from_array([tw_re[0], tw_re[16], tw_re[32], tw_re[48]]);
+    let twi_v = f32x4::from_array([tw_im[0], tw_im[16], tw_im[32], tw_im[48]]);
+    let twr4 = tw_re[64];
+    let twi4 = tw_im[64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let base = i * 10;
+        let ar = unsafe { f32x4::from_slice_unchecked(re.split_at(base).1) };
+        let ai = unsafe { f32x4::from_slice_unchecked(im.split_at(base).1) };
+        let br = unsafe { f32x4::from_slice_unchecked(re.split_at(base + 5).1) };
+        let bi = unsafe { f32x4::from_slice_unchecked(im.split_at(base + 5).1) };
+        let tr = br * twr_v - bi * twi_v;
+        let ti = br * twi_v + bi * twr_v;
+        unsafe { (ar - tr).copy_to_slice_unchecked(re.split_at_mut(base + 5).1) };
+        unsafe { (ai - ti).copy_to_slice_unchecked(im.split_at_mut(base + 5).1) };
+        unsafe { (ar + tr).copy_to_slice_unchecked(re.split_at_mut(base).1) };
+        unsafe { (ai + ti).copy_to_slice_unchecked(im.split_at_mut(base).1) };
+
+        let ar4 = re[base + 4]; let ai4 = im[base + 4];
+        let br4 = re[base + 9]; let bi4 = im[base + 9];
+        let tr4 = sub32(mul32(br4, twr4), mul32(bi4, twi4));
+        let ti4 = add32(mul32(br4, twi4), mul32(bi4, twr4));
+        re[base + 9] = sub32(ar4, tr4);
+        im[base + 9] = sub32(ai4, ti4);
+        re[base + 4] = add32(ar4, tr4);
+        im[base + 4] = add32(ai4, ti4);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn kf_bfly4_8lane_step(
+    re: &mut [f32],
+    im: &mut [f32],
+    i0: usize, i1: usize, i2: usize, i3: usize,
+    t1r: f32x8, t1i: f32x8,
+    t2r: f32x8, t2i: f32x8,
+    t3r: f32x8, t3i: f32x8,
+    inverse: u32,
+)
+    requires {
+        (i0 + 8 ≤ length re.old)
+        × (i1 + 8 ≤ length re.old)
+        × (i2 + 8 ≤ length re.old)
+        × (i3 + 8 ≤ length re.old)
+        × (i0 + 8 ≤ length im.old)
+        × (i1 + 8 ≤ length im.old)
+        × (i2 + 8 ≤ length im.old)
+        × (i3 + 8 ≤ length im.old)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let f0r = unsafe { f32x8::from_slice_unchecked(re.split_at(i0).1) };
+    let f0i = unsafe { f32x8::from_slice_unchecked(im.split_at(i0).1) };
+    let f1r = unsafe { f32x8::from_slice_unchecked(re.split_at(i1).1) };
+    let f1i = unsafe { f32x8::from_slice_unchecked(im.split_at(i1).1) };
+    let f2r = unsafe { f32x8::from_slice_unchecked(re.split_at(i2).1) };
+    let f2i = unsafe { f32x8::from_slice_unchecked(im.split_at(i2).1) };
+    let f3r = unsafe { f32x8::from_slice_unchecked(re.split_at(i3).1) };
+    let f3i = unsafe { f32x8::from_slice_unchecked(im.split_at(i3).1) };
+
+    let (s0r, s0i) = cmul_f32x8(f1r, f1i, t1r, t1i);
+    let (s1r, s1i) = cmul_f32x8(f2r, f2i, t2r, t2i);
+    let (s2r, s2i) = cmul_f32x8(f3r, f3i, t3r, t3i);
+
+    let s5r = f0r - s1r; let s5i = f0i - s1i;
+    let f0ar = f0r + s1r; let f0ai = f0i + s1i;
+    let s3r = s0r + s2r; let s3i = s0i + s2i;
+    let s4r = s0r - s2r; let s4i = s0i - s2i;
+
+    unsafe { (f0ar - s3r).copy_to_slice_unchecked(re.split_at_mut(i2).1) };
+    unsafe { (f0ai - s3i).copy_to_slice_unchecked(im.split_at_mut(i2).1) };
+    unsafe { (f0ar + s3r).copy_to_slice_unchecked(re.split_at_mut(i0).1) };
+    unsafe { (f0ai + s3i).copy_to_slice_unchecked(im.split_at_mut(i0).1) };
+    if inverse != 0 {
+        unsafe { (s5r - s4i).copy_to_slice_unchecked(re.split_at_mut(i1).1) };
+        unsafe { (s5i + s4r).copy_to_slice_unchecked(im.split_at_mut(i1).1) };
+        unsafe { (s5r + s4i).copy_to_slice_unchecked(re.split_at_mut(i3).1) };
+        unsafe { (s5i - s4r).copy_to_slice_unchecked(im.split_at_mut(i3).1) };
+    } else {
+        unsafe { (s5r + s4i).copy_to_slice_unchecked(re.split_at_mut(i1).1) };
+        unsafe { (s5i - s4r).copy_to_slice_unchecked(im.split_at_mut(i1).1) };
+        unsafe { (s5r - s4i).copy_to_slice_unchecked(re.split_at_mut(i3).1) };
+        unsafe { (s5i + s4r).copy_to_slice_unchecked(im.split_at_mut(i3).1) };
+    }
+}
+
+#[inline(always)]
+fn load_strided_8(arr: &[f32], start: usize, step: usize) -> f32x8
+    requires { start + 7 * step < length arr.now }
+{
+    if step == 1 {
+        unsafe { f32x8::from_slice_unchecked(arr.split_at(start).1) }
+    } else {
+        f32x8::from_array([
+            arr[start],
+            arr[start + step],
+            arr[start + 2 * step],
+            arr[start + 3 * step],
+            arr[start + 4 * step],
+            arr[start + 5 * step],
+            arr[start + 6 * step],
+            arr[start + 7 * step],
+        ])
+    }
+}
+
+pub fn kf_bfly4_soa_opt(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    fstride: usize,
+    m: usize,
+    n_groups: usize,
+    ncfft: usize,
+    inverse: u32,
+)
+    requires {
+        (1 ≤ m)
+        × (1 ≤ n_groups)
+        × (n_groups * (4 * m) ≤ ncfft)
+        × (fstride * (4 * m) ≤ ncfft)
+        × (ncfft ≤ length re.old)
+        × (ncfft ≤ length im.old)
+        × (ncfft ≤ length tw_re.now)
+        × (ncfft ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let mm = 4 * m;
+    let mut i: usize = 0;
+    while i < n_groups {
+        let base = i * mm;
+        let mut j: usize = 0;
+        while j + 8 <= m {
+            let i0 = base + j;
+            let i1 = i0 + m;
+            let i2 = i0 + m2;
+            let i3 = i0 + m3;
+            let tw1 = j * fstride;
+            let tw2 = tw1 * 2;
+            let tw3 = tw1 * 3;
+            let t1r = load_strided_8(tw_re, tw1, fstride);
+            let t1i = load_strided_8(tw_im, tw1, fstride);
+            let t2r = load_strided_8(tw_re, tw2, 2 * fstride);
+            let t2i = load_strided_8(tw_im, tw2, 2 * fstride);
+            let t3r = load_strided_8(tw_re, tw3, 3 * fstride);
+            let t3i = load_strided_8(tw_im, tw3, 3 * fstride);
+            kf_bfly4_8lane_step(re, im, i0, i1, i2, i3, t1r, t1i, t2r, t2i, t3r, t3i, inverse);
+            j += 8;
+        }
+        let mut jt: usize = j;
+        while jt < m {
+            let i0 = base + jt;
+            let i1 = i0 + m;
+            let i2 = i0 + m2;
+            let i3 = i0 + m3;
+            let tw1 = jt * fstride;
+            let tw2 = tw1 * 2;
+            let tw3 = tw1 * 3;
+            let f0r = re[i0]; let f0i = im[i0];
+            let f1r = re[i1]; let f1i = im[i1];
+            let f2r = re[i2]; let f2i = im[i2];
+            let f3r = re[i3]; let f3i = im[i3];
+            let t1r = tw_re[tw1]; let t1i = tw_im[tw1];
+            let t2r = tw_re[tw2]; let t2i = tw_im[tw2];
+            let t3r = tw_re[tw3]; let t3i = tw_im[tw3];
+
+            let s0r = sub32(mul32(f1r, t1r), mul32(f1i, t1i));
+            let s0i = add32(mul32(f1r, t1i), mul32(f1i, t1r));
+            let s1r = sub32(mul32(f2r, t2r), mul32(f2i, t2i));
+            let s1i = add32(mul32(f2r, t2i), mul32(f2i, t2r));
+            let s2r = sub32(mul32(f3r, t3r), mul32(f3i, t3i));
+            let s2i = add32(mul32(f3r, t3i), mul32(f3i, t3r));
+
+            let s5r = sub32(f0r, s1r); let s5i = sub32(f0i, s1i);
+            let f0ar = add32(f0r, s1r); let f0ai = add32(f0i, s1i);
+            let s3r = add32(s0r, s2r); let s3i = add32(s0i, s2i);
+            let s4r = sub32(s0r, s2r); let s4i = sub32(s0i, s2i);
+
+            re[i2] = sub32(f0ar, s3r); im[i2] = sub32(f0ai, s3i);
+            re[i0] = add32(f0ar, s3r); im[i0] = add32(f0ai, s3i);
+            if inverse != 0 {
+                re[i1] = sub32(s5r, s4i); im[i1] = add32(s5i, s4r);
+                re[i3] = add32(s5r, s4i); im[i3] = sub32(s5i, s4r);
+            } else {
+                re[i1] = add32(s5r, s4i); im[i1] = sub32(s5i, s4r);
+                re[i3] = sub32(s5r, s4i); im[i3] = add32(s5i, s4r);
+            }
+            jt += 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn spx_fftr_n320_forward_opt(
+    timedata: &[f32],
+    freqdata: &mut [f32],
+    perm: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    stw_re: &[f32],
+    stw_im: &[f32],
+    tmp_re: &mut [f32],
+    tmp_im: &mut [f32],
+    scale: f32,
+)
+    requires {
+        (320 ≤ length timedata.now)
+        × (320 ≤ length freqdata.old)
+        × (160 ≤ length perm.now)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now)
+        × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old)
+        × (160 ≤ length tmp_im.old)
+    }
+    ensures {
+        (length freqdata.new ≡ length freqdata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < 160 {
+        let p = perm[i];
+        if p < 160 {
+            tmp_re[i] = timedata[2 * p];
+            tmp_im[i] = timedata[2 * p + 1];
+        }
+        i += 1;
+    }
+    kf_bfly5_m1_32g_opt(tmp_re, tmp_im, tw_re, tw_im);
+    kf_bfly2_m5_16g_opt(tmp_re, tmp_im, tw_re, tw_im);
+    kf_bfly4_soa_opt(tmp_re, tmp_im, tw_re, tw_im, 4, 10, 4, 160, 0);
+    kf_bfly4_soa_opt(tmp_re, tmp_im, tw_re, tw_im, 1, 40, 1, 160, 0);
+
+    let tdcr = tmp_re[0];
+    let tdci = tmp_im[0];
+    freqdata[0] = mul32(add32(tdcr, tdci), scale);
+    freqdata[319] = mul32(sub32(tdcr, tdci), scale);
+
+    let half_v = f32x8::splat(0.5);
+    let scale_v = f32x8::splat(scale);
+    let mut k: usize = 1;
+    while k + 7 <= 79 {
+        let ar = unsafe { f32x8::from_slice_unchecked(tmp_re.split_at(k).1) };
+        let ai = unsafe { f32x8::from_slice_unchecked(tmp_im.split_at(k).1) };
+        let rev_off = 153 - k;
+        let br_raw = unsafe { f32x8::from_slice_unchecked(tmp_re.split_at(rev_off).1) }.to_array();
+        let bi_raw = unsafe { f32x8::from_slice_unchecked(tmp_im.split_at(rev_off).1) }.to_array();
+        let br = f32x8::from_array([br_raw[7], br_raw[6], br_raw[5], br_raw[4], br_raw[3], br_raw[2], br_raw[1], br_raw[0]]);
+        let bi = f32x8::from_array([bi_raw[7], bi_raw[6], bi_raw[5], bi_raw[4], bi_raw[3], bi_raw[2], bi_raw[1], bi_raw[0]]);
+        let f2k_r = ar - br;
+        let f2k_i = ai + bi;
+        let f1kr = ar + br;
+        let f1ki = ai - bi;
+        let stwr = unsafe { f32x8::from_slice_unchecked(stw_re.split_at(k).1) };
+        let stwi = unsafe { f32x8::from_slice_unchecked(stw_im.split_at(k).1) };
+        let twr = f2k_r * stwr - f2k_i * stwi;
+        let twi = f2k_i * stwr + f2k_r * stwi;
+
+        let lo_r = (half_v * (f1kr + twr)) * scale_v;
+        let lo_i = (half_v * (f1ki + twi)) * scale_v;
+        let hi_r = (half_v * (f1kr - twr)) * scale_v;
+        let hi_i = (half_v * (twi - f1ki)) * scale_v;
+
+        interleave_store_8cpx(freqdata, 2 * k - 1, lo_r, lo_i);
+        let hr = hi_r.to_array();
+        let hi = hi_i.to_array();
+        let hr_rev = f32x8::from_array([hr[7], hr[6], hr[5], hr[4], hr[3], hr[2], hr[1], hr[0]]);
+        let hi_rev = f32x8::from_array([hi[7], hi[6], hi[5], hi[4], hi[3], hi[2], hi[1], hi[0]]);
+        interleave_store_8cpx(freqdata, 2 * rev_off - 1, hr_rev, hi_rev);
+        k += 8;
+    }
+    let mut kt: usize = k;
+    while kt <= 80 {
+        let ar = tmp_re[kt]; let ai = tmp_im[kt];
+        let br = tmp_re[160 - kt]; let bi = tmp_im[160 - kt];
+        let f2k_r = sub32(ar, br); let f2k_i = add32(ai, bi);
+        let f1kr = add32(ar, br); let f1ki = sub32(ai, bi);
+        let stwr = stw_re[kt]; let stwi = stw_im[kt];
+        let twr = sub32(mul32(f2k_r, stwr), mul32(f2k_i, stwi));
+        let twi = add32(mul32(f2k_i, stwr), mul32(f2k_r, stwi));
+        freqdata[2 * kt - 1] = mul32(mul32(0.5, add32(f1kr, twr)), scale);
+        freqdata[2 * kt] = mul32(mul32(0.5, add32(f1ki, twi)), scale);
+        freqdata[2 * (160 - kt) - 1] = mul32(mul32(0.5, sub32(f1kr, twr)), scale);
+        freqdata[2 * (160 - kt)] = mul32(mul32(0.5, sub32(twi, f1ki)), scale);
+        kt += 1;
+    }
+}
+
+pub fn spx_fftr_n320_inverse_opt(
+    freqdata: &[f32],
+    timedata: &mut [f32],
+    perm: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    stw_re: &[f32],
+    stw_im: &[f32],
+    tmp_re: &mut [f32],
+    tmp_im: &mut [f32],
+    scr_re: &mut [f32],
+    scr_im: &mut [f32],
+)
+    requires {
+        (320 ≤ length freqdata.now)
+        × (320 ≤ length timedata.old)
+        × (160 ≤ length perm.now)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now)
+        × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old)
+        × (160 ≤ length tmp_im.old)
+        × (160 ≤ length scr_re.old)
+        × (160 ≤ length scr_im.old)
+    }
+    ensures {
+        (length timedata.new ≡ length timedata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+        × (length scr_re.new ≡ length scr_re.old)
+        × (length scr_im.new ≡ length scr_im.old)
+    }
+{
+    tmp_re[0] = add32(freqdata[0], freqdata[319]);
+    tmp_im[0] = sub32(freqdata[0], freqdata[319]);
+
+    let neg1 = f32x8::splat(-1.0);
+    let mut k: usize = 1;
+    while k + 7 <= 79 {
+        let rev_off = 153 - k;
+        let (fkr, fki) = deinterleave_8cpx(freqdata, 2 * k - 1);
+        let (hr_raw, hi_raw) = deinterleave_8cpx(freqdata, 2 * rev_off - 1);
+        let hrr = hr_raw.to_array();
+        let hir = hi_raw.to_array();
+        let fnkcr = f32x8::from_array([hrr[7], hrr[6], hrr[5], hrr[4], hrr[3], hrr[2], hrr[1], hrr[0]]);
+        let fnkci = f32x8::from_array([hir[7], hir[6], hir[5], hir[4], hir[3], hir[2], hir[1], hir[0]]) * neg1;
+        let fekr = fkr + fnkcr;
+        let feki = fki + fnkci;
+        let tmpr = fkr - fnkcr;
+        let tmpi = fki - fnkci;
+        let stwr = unsafe { f32x8::from_slice_unchecked(stw_re.split_at(k).1) };
+        let stwi = unsafe { f32x8::from_slice_unchecked(stw_im.split_at(k).1) };
+        let (fokr, foki) = cmul_f32x8(tmpr, tmpi, stwr, stwi);
+
+        unsafe { (fekr + fokr).copy_to_slice_unchecked(tmp_re.split_at_mut(k).1) };
+        unsafe { (feki + foki).copy_to_slice_unchecked(tmp_im.split_at_mut(k).1) };
+        let dr = (fekr - fokr).to_array();
+        let di = ((feki - foki) * neg1).to_array();
+        let dr_rev = f32x8::from_array([dr[7], dr[6], dr[5], dr[4], dr[3], dr[2], dr[1], dr[0]]);
+        let di_rev = f32x8::from_array([di[7], di[6], di[5], di[4], di[3], di[2], di[1], di[0]]);
+        unsafe { dr_rev.copy_to_slice_unchecked(tmp_re.split_at_mut(rev_off).1) };
+        unsafe { di_rev.copy_to_slice_unchecked(tmp_im.split_at_mut(rev_off).1) };
+        k += 8;
+    }
+    let mut kt: usize = k;
+    while kt <= 80 {
+        let fkr = freqdata[2 * kt - 1]; let fki = freqdata[2 * kt];
+        let fnkcr = freqdata[2 * (160 - kt) - 1]; let fnkci = neg32(freqdata[2 * (160 - kt)]);
+        let fekr = add32(fkr, fnkcr); let feki = add32(fki, fnkci);
+        let tmpr = sub32(fkr, fnkcr); let tmpi = sub32(fki, fnkci);
+        let stwr = stw_re[kt]; let stwi = stw_im[kt];
+        let fokr = sub32(mul32(tmpr, stwr), mul32(tmpi, stwi));
+        let foki = add32(mul32(tmpr, stwi), mul32(tmpi, stwr));
+        tmp_re[kt] = add32(fekr, fokr);
+        tmp_im[kt] = add32(feki, foki);
+        tmp_re[160 - kt] = sub32(fekr, fokr);
+        tmp_im[160 - kt] = mul32(sub32(feki, foki), -1.0);
+        kt += 1;
+    }
+
+    let mut i: usize = 0;
+    while i < 160 {
+        let p = perm[i];
+        if p < 160 {
+            scr_re[i] = tmp_re[p];
+            scr_im[i] = tmp_im[p];
+        }
+        i += 1;
+    }
+    kf_bfly5_m1_32g_opt(scr_re, scr_im, tw_re, tw_im);
+    kf_bfly2_m5_16g_opt(scr_re, scr_im, tw_re, tw_im);
+    kf_bfly4_soa_opt(scr_re, scr_im, tw_re, tw_im, 4, 10, 4, 160, 1);
+    kf_bfly4_soa_opt(scr_re, scr_im, tw_re, tw_im, 1, 40, 1, 160, 1);
+
+    let mut j: usize = 0;
+    while j + 8 <= 160 {
+        let rv = unsafe { f32x8::from_slice_unchecked(scr_re.split_at(j).1) };
+        let iv = unsafe { f32x8::from_slice_unchecked(scr_im.split_at(j).1) };
+        interleave_store_8cpx(timedata, 2 * j, rv, iv);
+        j += 8;
+    }
+}
+
+// ============================================================================
+// 16. Preprocessor gain pass: 4-wide `f64x4::sqrt()` (`0 ULP`)
+// ============================================================================
+
+#[inline(always)]
+fn hypergeom_gain_scalar(theta: f32, sq_theta: f64) -> f32 {
+    let integer = f64_to_f32(floor64(f32_to_f64(mul32(2.0, theta))));
+    let ind = f32_to_i32(integer);
+    if ind < 0 {
+        1.0
+    } else if ind > 19 {
+        f64_to_f32(add64(1.0, div64(0.1296, f32_to_f64(theta))))
+    } else {
+        let frac = sub32(mul32(2.0, theta), integer);
+        let iu = ind as usize;
+        let num = add32(
+            mul32(sub32(1.0, frac), HYPERGEOM_TABLE[iu]),
+            mul32(frac, HYPERGEOM_TABLE[iu + 1]),
+        );
+        f64_to_f32(div64(f32_to_f64(num), sq_theta))
+    }
+}
+
+pub fn preprocess_gain_pass_opt(
+    prior: &[f32],
+    post: &[f32],
+    ps: &[f32],
+    gain_floor: &[f32],
+    gain: &mut [f32],
+    old_ps: &mut [f32],
+    gain2: &mut [f32],
+    n: usize,
+)
+    requires {
+        (n ≤ length prior.now)
+        × (n ≤ length post.now)
+        × (n ≤ length ps.now)
+        × (n ≤ length gain_floor.now)
+        × (n ≤ length gain.old)
+        × (n ≤ length old_ps.old)
+        × (n ≤ length gain2.old)
+    }
+    ensures {
+        (length gain.new ≡ length gain.old)
+        × (length old_ps.new ≡ length old_ps.old)
+        × (length gain2.new ≡ length gain2.old)
+    }
+{
+    let one_v = f32x4::splat(1.0);
+    let eps_v = f32x4::splat(0.0001);
+    let c02 = f32x4::splat(0.2);
+    let c08 = f32x4::splat(0.8);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let prv = unsafe { f32x4::from_slice_unchecked(prior.split_at(i).1) };
+        let pov = unsafe { f32x4::from_slice_unchecked(post.split_at(i).1) };
+        let psv = unsafe { f32x4::from_slice_unchecked(ps.split_at(i).1) };
+        let gfv = unsafe { f32x4::from_slice_unchecked(gain_floor.split_at(i).1) };
+        let prev_gv = unsafe { f32x4::from_slice_unchecked(gain.split_at(i).1) };
+        let opsv = unsafe { f32x4::from_slice_unchecked(old_ps.split_at(i).1) };
+        let pv = unsafe { f32x4::from_slice_unchecked(gain2.split_at(i).1) };
+
+        let prior_ratio_v = prv / (prv + one_v);
+        let theta_v = prior_ratio_v * (one_v + pov);
+        let sq_th = sqrt_f64x4((theta_v + eps_v).cast::<f64>()).to_array();
+        let th_a = theta_v.to_array();
+        let pr_a = prior_ratio_v.to_array();
+        let pg_a = prev_gv.to_array();
+        let gf_a = gfv.to_array();
+
+        let mut g_arr: [f32; 4] = [0.0; 4];
+        let mut gc_arr: [f32; 4] = [0.0; 4];
+        let mut l: usize = 0;
+        while l < 4 {
+            let mm = hypergeom_gain_scalar(th_a[l], sq_th[l]);
+            let pm = mul32(pr_a[l], mm);
+            let mut g = if pm < 1.0 { pm } else { 1.0 };
+            if mul32(0.333, g) > pg_a[l] {
+                g = mul32(3.0, pg_a[l]);
+            }
+            g_arr[l] = g;
+            gc_arr[l] = if g < gf_a[l] { gf_a[l] } else { g };
+            l += 1;
+        }
+        let gv = f32x4::from_array(g_arr);
+        let gcv = f32x4::from_array(gc_arr);
+        let new_ops = c02 * opsv + (c08 * (gv * gv)) * psv;
+        unsafe { new_ops.copy_to_slice_unchecked(old_ps.split_at_mut(i).1) };
+        unsafe { gcv.copy_to_slice_unchecked(gain.split_at_mut(i).1) };
+
+        let sq_gc = sqrt_f64x4(gcv.cast::<f64>());
+        let sq_gf = sqrt_f64x4(gfv.cast::<f64>());
+        let p64 = pv.cast::<f64>();
+        let omp64 = (one_v - pv).cast::<f64>();
+        let tmp_v = (p64 * sq_gc + omp64 * sq_gf).cast::<f32>();
+        let g2_v = tmp_v * tmp_v;
+        unsafe { g2_v.copy_to_slice_unchecked(gain2.split_at_mut(i).1) };
+        i += 4;
+    }
+
+    let mut it: usize = i;
+    while it < n {
+        let pr = prior[it];
+        let prior_ratio = div32(pr, add32(pr, 1.0));
+        let theta = mul32(prior_ratio, add32(1.0, post[it]));
+        let sq_th = sqrt64(f32_to_f64(add32(theta, 0.0001)));
+        let mm = hypergeom_gain_scalar(theta, sq_th);
+        let pm = mul32(prior_ratio, mm);
+        let mut g = if pm < 1.0 { pm } else { 1.0 };
+        let p = gain2[it];
+        let prev_g = gain[it];
+        if mul32(0.333, g) > prev_g {
+            g = mul32(3.0, prev_g);
+        }
+        old_ps[it] = add32(mul32(0.2, old_ps[it]), mul32(mul32(0.8, mul32(g, g)), ps[it]));
+        let gf = gain_floor[it];
+        let g_clamped = if g < gf { gf } else { g };
+        gain[it] = g_clamped;
+        let tmp = f64_to_f32(add64(
+            mul64(f32_to_f64(p), sqrt64(f32_to_f64(g_clamped))),
+            mul64(f32_to_f64(sub32(1.0, p)), sqrt64(f32_to_f64(gf))),
+        ));
+        gain2[it] = mul32(tmp, tmp);
+        it += 1;
+    }
+}
+
+#[test]
+fn test_speexdsp_opt()
+    panics_only_if { ⊤ }
+{
+    let x: [f32; 18] = [
+        2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+    ];
+    let mut ps: [f32; 10] = [0.0; 10];
+    power_spectrum_opt(&x, &mut ps, 18);
+    assert_eq!(ps[0], 4.0);
+    assert_eq!(ps[1], 25.0);
+    assert_eq!(ps[9], 36.0);
+    let ip = mdf_inner_prod_opt(&x, &x, 16);
+    assert!(ip > 0.0);
+}

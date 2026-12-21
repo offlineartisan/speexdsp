@@ -1,0 +1,334 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.speexdsp_opt.crate.given use
+    direct_single_8out-given, filter_dc_notch16_opt-given, interp_single_4out-given,
+    kf_bfly2_m5_16g_opt-given, kf_bfly4_soa_opt-given, kf_bfly5_m1_32g_opt-given,
+    mdf_inner_prod_opt-given, power_spectrum_accum_opt-given, power_spectrum_opt-given,
+    preprocess_gain_pass_opt-given, resampler_basic_direct_double_opt-given,
+    resampler_basic_direct_single_opt-given, resampler_basic_interpolate_double_opt-given,
+    resampler_basic_interpolate_single_opt-given, spectral_mul_accum_opt-given,
+    spx_fftr_n320_forward_opt-given, spx_fftr_n320_inverse_opt-given,
+    weighted_spectral_mul_conj_accum_all_opt-given, weighted_spectral_mul_conj_opt-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub direct_single_8out {𝓁} : direct_single_8out-given {𝓁, _}
+direct_single_8out = record {
+  loop-j = λ now. now.j ≤ now.filt_len;
+  loop-j-measure = λ now. now.filt_len - now.j;
+  loop-jt = λ now. now.jt ≤ now.filt_len;
+  loop-jt-measure = λ now. now.filt_len - now.jt;
+}
+
+abbrev pub resampler_basic_direct_single_opt {𝓁} : resampler_basic_direct_single_opt-given {𝓁, _}
+resampler_basic_direct_single_opt = record {
+  loop-ls = λ now.
+    (now.out_sample ≤ now.out_len)
+    × (now.sfn < now.den_rate)
+    × (now.ls ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls-measure = λ now. now.out_len - now.out_sample;
+  loop-k = λ now.
+    (now.k ≤ 8)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-k-measure = λ now. 8 - now.k;
+  loop-ls_t = λ now.
+    (now.out_t ≤ now.out_len)
+    × (now.sfn_t < now.den_rate)
+    × (now.ls_t ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls_t-measure = λ now. now.out_len - now.out_t;
+  loop-j = λ now.
+    (now.j ≤ now.filt_len)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-j-measure = λ now. now.filt_len - now.j;
+}
+
+abbrev pub resampler_basic_direct_double_opt {𝓁} : resampler_basic_direct_double_opt-given {𝓁, _}
+resampler_basic_direct_double_opt = record {
+  loop-ls = λ now.
+    (now.out_sample ≤ now.out_len)
+    × (now.sfn < now.den_rate)
+    × (now.ls ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls-measure = λ now. now.out_len - now.out_sample;
+  loop-j = λ now.
+    (now.j ≤ now.filt_len)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-j-measure = λ now. now.filt_len - now.j;
+}
+
+abbrev pub interp_single_4out {𝓁} : interp_single_4out-given {𝓁, _}
+interp_single_4out = record {
+  loop-j = λ now.
+    (now.j ≤ now.filt_len)
+    × (now.b0 ≡ 2 + (now.j + 1) * now.oversample - now.off0)
+    × (now.b1 ≡ 2 + (now.j + 1) * now.oversample - now.off1)
+    × (now.b2 ≡ 2 + (now.j + 1) * now.oversample - now.off2)
+    × (now.b3 ≡ 2 + (now.j + 1) * now.oversample - now.off3);
+  loop-j-measure = λ now. now.filt_len - now.j;
+}
+
+abbrev pub resampler_basic_interpolate_single_opt {𝓁} : resampler_basic_interpolate_single_opt-given {𝓁, _}
+resampler_basic_interpolate_single_opt = record {
+  loop-ls = λ now.
+    (now.out_sample ≤ now.out_len)
+    × (now.sfn < now.den_rate)
+    × (now.ls ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls-measure = λ now. now.out_len - now.out_sample;
+  loop-ls_t = λ now.
+    (now.out_t ≤ now.out_len)
+    × (now.sfn_t < now.den_rate)
+    × (now.ls_t ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls_t-measure = λ now. now.out_len - now.out_t;
+  loop-j = λ now.
+    (now.j ≤ now.filt_len)
+    × (now.b ≡ 2 + (now.j + 1) * now.oversample - now.offset)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-j-measure = λ now. now.filt_len - now.j;
+}
+
+abbrev pub resampler_basic_interpolate_double_opt {𝓁} : resampler_basic_interpolate_double_opt-given {𝓁, _}
+resampler_basic_interpolate_double_opt = record {
+  loop-ls = λ now.
+    (now.out_sample ≤ now.out_len)
+    × (now.sfn < now.den_rate)
+    × (now.ls ≤ now.in_len + now.int_advance + 1)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-ls-measure = λ now. now.out_len - now.out_sample;
+  loop-j = λ now.
+    (now.j ≤ now.filt_len)
+    × (now.b ≡ 2 + (now.j + 1) * now.oversample - now.offset)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.state.old ≡ length now.args.state.old);
+  loop-j-measure = λ now. now.filt_len - now.j;
+}
+
+abbrev pub spectral_mul_accum_opt {𝓁} : spectral_mul_accum_opt-given {𝓁, _}
+spectral_mul_accum_opt = record {
+  loop-jd = λ now. (now.jd ≤ now.m) × (length now.acc.old ≡ length now.args.acc.old);
+  loop-jd-measure = λ now. now.m - now.jd;
+  loop-i = λ now. (now.i ≤ now.n) × (length now.acc.old ≡ length now.args.acc.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-j = λ now. (now.j ≤ now.m) × (length now.acc.old ≡ length now.args.acc.old);
+  loop-j-measure = λ now. now.m - now.j;
+  loop-it = λ now. (now.it ≤ now.n) × (length now.acc.old ≡ length now.args.acc.old);
+  loop-it-measure = λ now. now.n - now.it;
+  loop-jt = λ now. (now.jt ≤ now.m) × (length now.acc.old ≡ length now.args.acc.old);
+  loop-jt-measure = λ now. now.m - now.jt;
+}
+
+abbrev pub weighted_spectral_mul_conj_opt {𝓁} : weighted_spectral_mul_conj_opt-given {𝓁, _}
+weighted_spectral_mul_conj_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (2 * now.j ≡ now.i + 1)
+    × (length now.prod.old ≡ length now.args.prod.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (2 * now.jt ≡ now.it + 1)
+    × (length now.prod.old ≡ length now.args.prod.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub weighted_spectral_mul_conj_accum_all_opt {𝓁} : weighted_spectral_mul_conj_accum_all_opt-given {𝓁, _}
+weighted_spectral_mul_conj_accum_all_opt = record {
+  loop-blk = λ now. (now.blk ≤ now.m) × (length now.w_weights.old ≡ length now.args.w_weights.old);
+  loop-blk-measure = λ now. now.blk;
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (2 * now.j ≡ now.i + 1)
+    × (length now.w_weights.old ≡ length now.args.w_weights.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (2 * now.jt ≡ now.it + 1)
+    × (length now.w_weights.old ≡ length now.args.w_weights.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub power_spectrum_opt {𝓁} : power_spectrum_opt-given {𝓁, _}
+power_spectrum_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (2 * now.j ≡ now.i + 1)
+    × (length now.ps.old ≡ length now.args.ps.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (2 * now.jt ≡ now.it + 1)
+    × (length now.ps.old ≡ length now.args.ps.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub power_spectrum_accum_opt {𝓁} : power_spectrum_accum_opt-given {𝓁, _}
+power_spectrum_accum_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (2 * now.j ≡ now.i + 1)
+    × (length now.ps.old ≡ length now.args.ps.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (2 * now.jt ≡ now.it + 1)
+    × (length now.ps.old ≡ length now.args.ps.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub mdf_inner_prod_opt {𝓁} : mdf_inner_prod_opt-given {𝓁, _}
+mdf_inner_prod_opt = record {
+  loop-k = λ now. now.k ≤ now.len;
+  loop-k-measure = λ now. now.len - now.k;
+  loop-kt = λ now. now.kt ≤ now.len;
+  loop-kt-measure = λ now. now.len - now.kt;
+}
+
+abbrev pub filter_dc_notch16_opt {𝓁} : filter_dc_notch16_opt-given {𝓁, _}
+filter_dc_notch16_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.len)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (length now.mem.old ≡ length now.args.mem.old);
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub kf_bfly5_m1_32g_opt {𝓁} : kf_bfly5_m1_32g_opt-given {𝓁, _}
+kf_bfly5_m1_32g_opt = record {
+  loop-g = λ now.
+    (now.g ≤ 32)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-g-measure = λ now. 32 - now.g;
+  loop-k = λ now.
+    (now.k ≤ 8)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub kf_bfly2_m5_16g_opt {𝓁} : kf_bfly2_m5_16g_opt-given {𝓁, _}
+kf_bfly2_m5_16g_opt = record {
+  loop-i = λ now.
+    (now.i ≤ 16)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub kf_bfly4_soa_opt {𝓁} : kf_bfly4_soa_opt-given {𝓁, _}
+kf_bfly4_soa_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n_groups)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-i-measure = λ now. now.n_groups - now.i;
+  loop-j = λ now.
+    (now.j ≤ now.m)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-j-measure = λ now. now.m - now.j;
+  loop-jt = λ now.
+    (now.jt ≤ now.m)
+    × (length now.re.old ≡ length now.args.re.old)
+    × (length now.im.old ≡ length now.args.im.old);
+  loop-jt-measure = λ now. now.m - now.jt;
+}
+
+abbrev pub spx_fftr_n320_forward_opt {𝓁} : spx_fftr_n320_forward_opt-given {𝓁, _}
+spx_fftr_n320_forward_opt = record {
+  loop-i = λ now.
+    (now.i ≤ 160)
+    × (length now.freqdata.old ≡ length now.args.freqdata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old);
+  loop-i-measure = λ now. 160 - now.i;
+  loop-k = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ 81)
+    × (length now.freqdata.old ≡ length now.args.freqdata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old);
+  loop-k-measure = λ now. 81 - now.k;
+  loop-kt = λ now.
+    (1 ≤ now.kt)
+    × (now.kt ≤ 81)
+    × (length now.freqdata.old ≡ length now.args.freqdata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old);
+  loop-kt-measure = λ now. 81 - now.kt;
+}
+
+abbrev pub spx_fftr_n320_inverse_opt {𝓁} : spx_fftr_n320_inverse_opt-given {𝓁, _}
+spx_fftr_n320_inverse_opt = record {
+  loop-k = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ 81)
+    × (length now.timedata.old ≡ length now.args.timedata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old)
+    × (length now.scr_re.old ≡ length now.args.scr_re.old)
+    × (length now.scr_im.old ≡ length now.args.scr_im.old);
+  loop-k-measure = λ now. 81 - now.k;
+  loop-kt = λ now.
+    (1 ≤ now.kt)
+    × (now.kt ≤ 81)
+    × (length now.timedata.old ≡ length now.args.timedata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old)
+    × (length now.scr_re.old ≡ length now.args.scr_re.old)
+    × (length now.scr_im.old ≡ length now.args.scr_im.old);
+  loop-kt-measure = λ now. 81 - now.kt;
+  loop-i = λ now.
+    (now.i ≤ 160)
+    × (length now.timedata.old ≡ length now.args.timedata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old)
+    × (length now.scr_re.old ≡ length now.args.scr_re.old)
+    × (length now.scr_im.old ≡ length now.args.scr_im.old);
+  loop-i-measure = λ now. 160 - now.i;
+  loop-j = λ now.
+    (now.j ≤ 160)
+    × (length now.timedata.old ≡ length now.args.timedata.old)
+    × (length now.tmp_re.old ≡ length now.args.tmp_re.old)
+    × (length now.tmp_im.old ≡ length now.args.tmp_im.old)
+    × (length now.scr_re.old ≡ length now.args.scr_re.old)
+    × (length now.scr_im.old ≡ length now.args.scr_im.old);
+  loop-j-measure = λ now. 160 - now.j;
+}
+
+abbrev pub preprocess_gain_pass_opt {𝓁} : preprocess_gain_pass_opt-given {𝓁, _}
+preprocess_gain_pass_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (length now.gain.old ≡ length now.args.gain.old)
+    × (length now.old_ps.old ≡ length now.args.old_ps.old)
+    × (length now.gain2.old ≡ length now.args.gain2.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-l = λ now.
+    (now.l ≤ 4)
+    × (length now.gain.old ≡ length now.args.gain.old)
+    × (length now.old_ps.old ≡ length now.args.old_ps.old)
+    × (length now.gain2.old ≡ length now.args.gain2.old);
+  loop-l-measure = λ now. 4 - now.l;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (length now.gain.old ≡ length now.args.gain.old)
+    × (length now.old_ps.old ≡ length now.args.old_ps.old)
+    × (length now.gain2.old ≡ length now.args.gain2.old);
+  loop-it-measure = λ now. now.n - now.it;
+}

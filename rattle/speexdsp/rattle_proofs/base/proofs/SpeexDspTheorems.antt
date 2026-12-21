@@ -1,0 +1,51 @@
+-- Mechanized Algebraic SpeexDSP Theorems over ℚ (resampler, MDF AEC, KissFFT, DC notch).
+
+from Rattle.speexdsp_base.specs use cpx_conj_im_q, cpx_conj_re_q, cpx_mul_im_q, cpx_mul_re_q, power_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ◌≡◌
+
+-- 1. Spectral conjugate multiplication of a bin with itself yields zero imaginary part.
+pub spectral_autocorr_im_zero_q : (xr xi : ℚ) → cpx_conj_im_q xr xi xr xi ≡ 𝟘
+spectral_autocorr_im_zero_q xr xi = ring (reify atom) unfold alike in tt
+
+-- 2. Spectral conjugate multiplication of a bin with itself equals power spectrum.
+pub spectral_autocorr_re_power_q : (xr xi : ℚ) → cpx_conj_re_q xr xi xr xi ≡ power_q xr xi
+spectral_autocorr_re_power_q xr xi = ring (reify atom) unfold alike in tt
+
+-- 3. Multiplicative power identity for complex spectral product: |X*Y|^2 = |X|^2 * |Y|^2.
+pub spectral_mul_power_q : (xr xi yr yi : ℚ)
+    → power_q (cpx_mul_re_q xr xi yr yi) (cpx_mul_im_q xr xi yr yi)
+      ≡ power_q xr xi *ℚ power_q yr yi
+spectral_mul_power_q xr xi yr yi = ring (reify atom) unfold alike in tt
+
+-- 4. Multiplicative power identity for conjugate product: |conj(X)*Y|^2 = |X|^2 * |Y|^2.
+pub spectral_conj_power_q : (xr xi yr yi : ℚ)
+    → power_q (cpx_conj_re_q xr xi yr yi) (cpx_conj_im_q xr xi yr yi)
+      ≡ power_q xr xi *ℚ power_q yr yi
+spectral_conj_power_q xr xi yr yi = ring (reify atom) unfold alike in tt
+
+-- 5. Radix-2 butterfly exact Parseval energy conservation: |a+t|^2 + |a-t|^2 = 2*(|a|^2 + |t|^2).
+pub kf_bfly2_parseval_q : (ar ai tr ti : ℚ)
+    → power_q (ar +ℚ tr) (ai +ℚ ti) +ℚ power_q (ar -ℚ tr) (ai -ℚ ti)
+      ≡ (𝟙 +ℚ 𝟙) *ℚ (power_q ar ai +ℚ power_q tr ti)
+kf_bfly2_parseval_q ar ai tr ti = ring (reify atom) unfold alike in tt
+
+-- 6. Radix-4 butterfly exact Parseval energy conservation across 4 complex outputs.
+pub kf_bfly4_parseval_q : (r0 i0 r1 i1 r2 i2 r3 i3 : ℚ)
+    → power_q ((r0 +ℚ r2) +ℚ (r1 +ℚ r3)) ((i0 +ℚ i2) +ℚ (i1 +ℚ i3))
+      +ℚ power_q ((r0 +ℚ r2) -ℚ (r1 +ℚ r3)) ((i0 +ℚ i2) -ℚ (i1 +ℚ i3))
+      +ℚ power_q ((r0 -ℚ r2) +ℚ (i1 -ℚ i3)) ((i0 -ℚ i2) -ℚ (r1 -ℚ r3))
+      +ℚ power_q ((r0 -ℚ r2) -ℚ (i1 -ℚ i3)) ((i0 -ℚ i2) +ℚ (r1 -ℚ r3))
+      ≡ (𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙) *ℚ (power_q r0 i0 +ℚ power_q r1 i1 +ℚ power_q r2 i2 +ℚ power_q r3 i3)
+kf_bfly4_parseval_q r0 i0 r1 i1 r2 i2 r3 i3 = ring (reify atom) unfold alike in tt
+
+-- 7. Cubic interpolation weights partition of unity: i0 + i1 + (1 - i0 - i1 - i3) + i3 = 1.
+pub cubic_partition_of_unity_q : (i0 i1 i3 : ℚ)
+    → i0 +ℚ i1 +ℚ (𝟙 -ℚ i0 -ℚ i1 -ℚ i3) +ℚ i3 ≡ 𝟙
+cubic_partition_of_unity_q i0 i1 i3 = ring (reify atom) unfold alike in tt
+
+-- 8. MDF pair inner product symmetry: (x0*y0 + x1*y1) = (y0*x0 + y1*x1).
+pub mdf_pair_dot_sym_q : (x0 x1 y0 y1 : ℚ)
+    → (x0 *ℚ y0 +ℚ x1 *ℚ y1) ≡ (y0 *ℚ x0 +ℚ y1 *ℚ x1)
+mdf_pair_dot_sym_q x0 x1 y0 y1 = ring (reify atom) unfold alike in tt

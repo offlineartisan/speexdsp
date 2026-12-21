@@ -1,0 +1,633 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `speexdsp` scalar baseline (`speexdsp_base`) and
+//! AVX2 SIMD (`speexdsp_opt`) kernels.
+
+// ============================================================================
+// Resampler kernels
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_direct_single_base(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_base::resampler_basic_direct_single_base(
+        filt_len, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_direct_single_opt(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_opt::resampler_basic_direct_single_opt(
+        filt_len, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_direct_double_base(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (4 ≤ filt_len)
+        × (filt_len % 4 ≡ 0)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_base::resampler_basic_direct_double_base(
+        filt_len, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_direct_double_opt(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (4 ≤ filt_len)
+        × (filt_len % 4 ≡ 0)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_opt::resampler_basic_direct_double_opt(
+        filt_len, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_interp_single_base(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_base::resampler_basic_interpolate_single_base(
+        filt_len, oversample, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_interp_single_opt(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_opt::resampler_basic_interpolate_single_opt(
+        filt_len, oversample, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_interp_double_base(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_base::resampler_basic_interpolate_double_base(
+        filt_len, oversample, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_resamp_interp_double_opt(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    speexdsp_opt::resampler_basic_interpolate_double_opt(
+        filt_len, oversample, sinc_table, mem, in_len, out, out_stride, out_len,
+        int_advance, frac_advance, den_rate, state,
+    )
+}
+
+// ============================================================================
+// MDF AEC spectral & time-domain kernels
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_spectral_mul_accum_base(
+    x: &[f32], y: &[f32], acc: &mut [f32], n: usize, m: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (m * n ≤ length x.now) × (m * n ≤ length y.now) × (n ≤ length acc.old)
+    }
+    ensures { length acc.new ≡ length acc.old }
+{
+    speexdsp_base::spectral_mul_accum_base(x, y, acc, n, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_spectral_mul_accum_opt(
+    x: &[f32], y: &[f32], acc: &mut [f32], n: usize, m: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (m * n ≤ length x.now) × (m * n ≤ length y.now) × (n ≤ length acc.old)
+    }
+    ensures { length acc.new ≡ length acc.old }
+{
+    speexdsp_opt::spectral_mul_accum_opt(x, y, acc, n, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_weighted_spectral_mul_conj_base(
+    w: &[f32], p: f32, x: &[f32], y: &[f32], prod: &mut [f32], n: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length w.now) × (n ≤ length x.now) × (n ≤ length y.now) × (n ≤ length prod.old)
+    }
+    ensures { length prod.new ≡ length prod.old }
+{
+    speexdsp_base::weighted_spectral_mul_conj_base(w, p, x, y, prod, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_weighted_spectral_mul_conj_opt(
+    w: &[f32], p: f32, x: &[f32], y: &[f32], prod: &mut [f32], n: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length w.now) × (n ≤ length x.now) × (n ≤ length y.now) × (n ≤ length prod.old)
+    }
+    ensures { length prod.new ≡ length prod.old }
+{
+    speexdsp_opt::weighted_spectral_mul_conj_opt(w, p, x, y, prod, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_weighted_spectral_mul_conj_accum_all_base(
+    power_1: &[f32], prop: &[f32], x_freq: &[f32], e_freq: &[f32], w_weights: &mut [f32], n: usize, m: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length power_1.now) × (m ≤ length prop.now)
+        × ((m + 1) * n ≤ length x_freq.now) × (n ≤ length e_freq.now) × (m * n ≤ length w_weights.old)
+    }
+    ensures { length w_weights.new ≡ length w_weights.old }
+{
+    speexdsp_base::weighted_spectral_mul_conj_accum_all_base(power_1, prop, x_freq, e_freq, w_weights, n, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_weighted_spectral_mul_conj_accum_all_opt(
+    power_1: &[f32], prop: &[f32], x_freq: &[f32], e_freq: &[f32], w_weights: &mut [f32], n: usize, m: usize,
+)
+    requires {
+        (2 ≤ n) × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length power_1.now) × (m ≤ length prop.now)
+        × ((m + 1) * n ≤ length x_freq.now) × (n ≤ length e_freq.now) × (m * n ≤ length w_weights.old)
+    }
+    ensures { length w_weights.new ≡ length w_weights.old }
+{
+    speexdsp_opt::weighted_spectral_mul_conj_accum_all_opt(power_1, prop, x_freq, e_freq, w_weights, n, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_power_spectrum_base(x: &[f32], ps: &mut [f32], n: usize)
+    requires { (2 ≤ n) × (n % 2 ≡ 0) × (n ≤ length x.now) × (n / 2 + 1 ≤ length ps.old) }
+    ensures { length ps.new ≡ length ps.old }
+{
+    speexdsp_base::power_spectrum_base(x, ps, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_power_spectrum_opt(x: &[f32], ps: &mut [f32], n: usize)
+    requires { (2 ≤ n) × (n % 2 ≡ 0) × (n ≤ length x.now) × (n / 2 + 1 ≤ length ps.old) }
+    ensures { length ps.new ≡ length ps.old }
+{
+    speexdsp_opt::power_spectrum_opt(x, ps, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_power_spectrum_accum_base(x: &[f32], ps: &mut [f32], n: usize)
+    requires { (2 ≤ n) × (n % 2 ≡ 0) × (n ≤ length x.now) × (n / 2 + 1 ≤ length ps.old) }
+    ensures { length ps.new ≡ length ps.old }
+{
+    speexdsp_base::power_spectrum_accum_base(x, ps, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_power_spectrum_accum_opt(x: &[f32], ps: &mut [f32], n: usize)
+    requires { (2 ≤ n) × (n % 2 ≡ 0) × (n ≤ length x.now) × (n / 2 + 1 ≤ length ps.old) }
+    ensures { length ps.new ≡ length ps.old }
+{
+    speexdsp_opt::power_spectrum_accum_opt(x, ps, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_mdf_inner_prod_base(x: &[f32], y: &[f32], len: usize) -> f32
+    requires { (len ≤ length x.now) × (len ≤ length y.now) }
+{
+    speexdsp_base::mdf_inner_prod_base(x, y, len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_mdf_inner_prod_opt(x: &[f32], y: &[f32], len: usize) -> f32
+    requires { (len ≤ length x.now) × (len ≤ length y.now) }
+{
+    speexdsp_opt::mdf_inner_prod_opt(x, y, len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_filter_dc_notch16_base(
+    input: &[i16], radius: f32, out: &mut [f32], mem: &mut [f32], stride: usize, len: usize,
+)
+    requires { (1 ≤ stride) × (len * stride ≤ length input.now) × (len ≤ length out.old) × (2 ≤ length mem.old) }
+    ensures { (length out.new ≡ length out.old) × (length mem.new ≡ length mem.old) }
+{
+    speexdsp_base::filter_dc_notch16_base(input, radius, out, mem, stride, len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_filter_dc_notch16_opt(
+    input: &[i16], radius: f32, out: &mut [f32], mem: &mut [f32], stride: usize, len: usize,
+)
+    requires { (1 ≤ stride) × (len * stride ≤ length input.now) × (len ≤ length out.old) × (2 ≤ length mem.old) }
+    ensures { (length out.new ≡ length out.old) × (length mem.new ≡ length mem.old) }
+{
+    speexdsp_opt::filter_dc_notch16_opt(input, radius, out, mem, stride, len);
+}
+
+// ============================================================================
+// KissFFT whole real FFT/IFFT (`n = 320`) & Preprocessor gain pass
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_fftr_n320_forward_base(
+    timedata: &[f32], freqdata: &mut [f32], perm: &[usize],
+    tw_re: &[f32], tw_im: &[f32], stw_re: &[f32], stw_im: &[f32],
+    tmp_re: &mut [f32], tmp_im: &mut [f32], scale: f32,
+)
+    requires {
+        (320 ≤ length timedata.now) × (320 ≤ length freqdata.old)
+        × (160 ≤ length perm.now) × (160 ≤ length tw_re.now) × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now) × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old) × (160 ≤ length tmp_im.old)
+    }
+    ensures {
+        (length freqdata.new ≡ length freqdata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+    }
+{
+    speexdsp_base::spx_fftr_n320_forward_base(
+        timedata, freqdata, perm, tw_re, tw_im, stw_re, stw_im, tmp_re, tmp_im, scale,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_fftr_n320_forward_opt(
+    timedata: &[f32], freqdata: &mut [f32], perm: &[usize],
+    tw_re: &[f32], tw_im: &[f32], stw_re: &[f32], stw_im: &[f32],
+    tmp_re: &mut [f32], tmp_im: &mut [f32], scale: f32,
+)
+    requires {
+        (320 ≤ length timedata.now) × (320 ≤ length freqdata.old)
+        × (160 ≤ length perm.now) × (160 ≤ length tw_re.now) × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now) × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old) × (160 ≤ length tmp_im.old)
+    }
+    ensures {
+        (length freqdata.new ≡ length freqdata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+    }
+{
+    speexdsp_opt::spx_fftr_n320_forward_opt(
+        timedata, freqdata, perm, tw_re, tw_im, stw_re, stw_im, tmp_re, tmp_im, scale,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_fftr_n320_inverse_base(
+    freqdata: &[f32], timedata: &mut [f32], perm: &[usize],
+    tw_re: &[f32], tw_im: &[f32], stw_re: &[f32], stw_im: &[f32],
+    tmp_re: &mut [f32], tmp_im: &mut [f32], scr_re: &mut [f32], scr_im: &mut [f32],
+)
+    requires {
+        (320 ≤ length freqdata.now) × (320 ≤ length timedata.old)
+        × (160 ≤ length perm.now) × (160 ≤ length tw_re.now) × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now) × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old) × (160 ≤ length tmp_im.old)
+        × (160 ≤ length scr_re.old) × (160 ≤ length scr_im.old)
+    }
+    ensures {
+        (length timedata.new ≡ length timedata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+        × (length scr_re.new ≡ length scr_re.old)
+        × (length scr_im.new ≡ length scr_im.old)
+    }
+{
+    speexdsp_base::spx_fftr_n320_inverse_base(
+        freqdata, timedata, perm, tw_re, tw_im, stw_re, stw_im, tmp_re, tmp_im, scr_re, scr_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_fftr_n320_inverse_opt(
+    freqdata: &[f32], timedata: &mut [f32], perm: &[usize],
+    tw_re: &[f32], tw_im: &[f32], stw_re: &[f32], stw_im: &[f32],
+    tmp_re: &mut [f32], tmp_im: &mut [f32], scr_re: &mut [f32], scr_im: &mut [f32],
+)
+    requires {
+        (320 ≤ length freqdata.now) × (320 ≤ length timedata.old)
+        × (160 ≤ length perm.now) × (160 ≤ length tw_re.now) × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now) × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old) × (160 ≤ length tmp_im.old)
+        × (160 ≤ length scr_re.old) × (160 ≤ length scr_im.old)
+    }
+    ensures {
+        (length timedata.new ≡ length timedata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+        × (length scr_re.new ≡ length scr_re.old)
+        × (length scr_im.new ≡ length scr_im.old)
+    }
+{
+    speexdsp_opt::spx_fftr_n320_inverse_opt(
+        freqdata, timedata, perm, tw_re, tw_im, stw_re, stw_im, tmp_re, tmp_im, scr_re, scr_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_preprocess_gain_pass_base(
+    prior: &[f32], post: &[f32], ps: &[f32], gain_floor: &[f32],
+    gain: &mut [f32], old_ps: &mut [f32], gain2: &mut [f32], n: usize,
+)
+    requires {
+        (n ≤ length prior.now) × (n ≤ length post.now) × (n ≤ length ps.now)
+        × (n ≤ length gain_floor.now) × (n ≤ length gain.old)
+        × (n ≤ length old_ps.old) × (n ≤ length gain2.old)
+    }
+    ensures {
+        (length gain.new ≡ length gain.old)
+        × (length old_ps.new ≡ length old_ps.old)
+        × (length gain2.new ≡ length gain2.old)
+    }
+{
+    speexdsp_base::preprocess_gain_pass_base(prior, post, ps, gain_floor, gain, old_ps, gain2, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn speexdsp_rattle_preprocess_gain_pass_opt(
+    prior: &[f32], post: &[f32], ps: &[f32], gain_floor: &[f32],
+    gain: &mut [f32], old_ps: &mut [f32], gain2: &mut [f32], n: usize,
+)
+    requires {
+        (n ≤ length prior.now) × (n ≤ length post.now) × (n ≤ length ps.now)
+        × (n ≤ length gain_floor.now) × (n ≤ length gain.old)
+        × (n ≤ length old_ps.old) × (n ≤ length gain2.old)
+    }
+    ensures {
+        (length gain.new ≡ length gain.old)
+        × (length old_ps.new ≡ length old_ps.old)
+        × (length gain2.new ≡ length gain2.old)
+    }
+{
+    speexdsp_opt::preprocess_gain_pass_opt(prior, post, ps, gain_floor, gain, old_ps, gain2, n);
+}

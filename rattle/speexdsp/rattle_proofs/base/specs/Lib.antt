@@ -1,0 +1,10 @@
+-- Exact rational specifications for `speexdsp` algebraic DSP identities.
+
+pub from Rattle.dsp_core.specs use cmul_q_re as cpx_mul_re_q, conj_mul_q_re as cpx_conj_re_q, magsq_q as power_q
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+abbrev pub cpx_mul_im_q : ℚ → ℚ → ℚ → ℚ → ℚ
+cpx_mul_im_q xr xi yr yi = xi *ℚ yr +ℚ xr *ℚ yi
+
+abbrev pub cpx_conj_im_q : ℚ → ℚ → ℚ → ℚ → ℚ
+cpx_conj_im_q xr xi yr yi = (𝟘 -ℚ xi) *ℚ yr +ℚ xr *ℚ yi

@@ -1,0 +1,1135 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved scalar baseline kernels for `speexdsp` (Regime B exact `0 ULP` / `0 LSB`):
+//! - Resampler direct & interpolated single/double hot loops
+//! - MDF AEC spectral multiply-accumulate, weighted conjugate multiply, power spectrum,
+//!   inner product, and DC notch filter
+//! - KissFFT real forward/inverse SoA radix-2/4/5 butterflies & real pack/unpack
+//! - Preprocessor Ephraim-Malah hypergeometric gain & square-root blending pass
+
+use core::ops::{Add, Div, Mul, Sub};
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+use dsp_core::{add32, mul32, neg32, sub32};
+
+const HYPERGEOM_TABLE: [f32; 21] = [
+    0.82157, 1.02017, 1.20461, 1.37534, 1.53363, 1.68092, 1.81865, 1.94811, 2.07038, 2.18638,
+    2.29688, 2.40255, 2.50391, 2.60144, 2.69551, 2.78647, 2.87458, 2.96015, 3.04333, 3.12431,
+    3.20326,
+];
+
+#[inline(always)]
+fn div32(a: f32, b: f32) -> f32 { a.div(b) }
+
+#[inline(always)]
+fn add64(a: f64, b: f64) -> f64 { a.add(b) }
+#[inline(always)]
+fn sub64(a: f64, b: f64) -> f64 { a.sub(b) }
+#[inline(always)]
+fn mul64(a: f64, b: f64) -> f64 { a.mul(b) }
+#[inline(always)]
+fn div64(a: f64, b: f64) -> f64 { a.div(b) }
+
+#[inline(always)]
+fn f32_to_f64(x: f32) -> f64 {
+    f32x2::from_array([x, 0.0]).cast::<f64>().to_array()[0]
+}
+#[inline(always)]
+fn f64_to_f32(x: f64) -> f32 {
+    f64x2::from_array([x, 0.0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn u32_to_f32(x: u32) -> f32 {
+    u32x2::from_array([x, 0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn i16_to_f32(x: i16) -> f32 {
+    i32x2::from_array([x as i32, 0]).cast::<f32>().to_array()[0]
+}
+#[inline(always)]
+fn sqrt64(x: f64) -> f64 {
+    f64x2::from_array([x, 0.0]).sqrt().to_array()[0]
+}
+#[inline(always)]
+fn floor64(x: f64) -> f64 {
+    f64x2::from_array([x, 0.0]).floor().to_array()[0]
+}
+#[inline(always)]
+fn f32_to_i32(x: f32) -> i32 {
+    f32x2::from_array([x, 0.0]).cast::<i32>().to_array()[0]
+}
+
+#[inline(always)]
+fn cubic_coef(frac: f32) -> (f32, f32, f32, f32) {
+    let i0 = add32(mul32(-0.16667, frac), mul32(mul32(mul32(0.16667, frac), frac), frac));
+    let i1 = sub32(
+        add32(frac, mul32(mul32(0.5, frac), frac)),
+        mul32(mul32(mul32(0.5, frac), frac), frac),
+    );
+    let i3 = sub32(
+        add32(mul32(-0.33333, frac), mul32(mul32(0.5, frac), frac)),
+        mul32(mul32(mul32(0.16667, frac), frac), frac),
+    );
+    let i2 = f64_to_f32(sub64(sub64(sub64(1.0, f32_to_f64(i0)), f32_to_f64(i1)), f32_to_f64(i3)));
+    (i0, i1, i2, i3)
+}
+
+/// 1. Proved scalar `resampler_basic_direct_single` (`0 ULP`).
+pub fn resampler_basic_direct_single_base(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let s_off = (sfn as usize) * filt_len;
+        let mut sum: f32 = 0.0;
+        let mut j: usize = 0;
+        while j < filt_len {
+            sum = add32(sum, mul32(sinc_table[s_off + j], mem[ls + j]));
+            j += 1;
+        }
+        out[out_stride * out_sample] = sum;
+        out_sample += 1;
+        ls += int_advance;
+        sfn += frac_advance;
+        if sfn >= den_rate {
+            sfn -= den_rate;
+            ls += 1;
+        }
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+/// 2. Proved scalar `resampler_basic_direct_double` (`0 ULP`).
+pub fn resampler_basic_direct_double_base(
+    filt_len: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (4 ≤ filt_len)
+        × (filt_len % 4 ≡ 0)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (den_rate * filt_len ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 100000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let s_off = (sfn as usize) * filt_len;
+        let mut a0: f64 = 0.0;
+        let mut a1: f64 = 0.0;
+        let mut a2: f64 = 0.0;
+        let mut a3: f64 = 0.0;
+        let mut j: usize = 0;
+        while j + 4 <= filt_len {
+            a0 = add64(a0, f32_to_f64(mul32(sinc_table[s_off + j], mem[ls + j])));
+            a1 = add64(a1, f32_to_f64(mul32(sinc_table[s_off + j + 1], mem[ls + j + 1])));
+            a2 = add64(a2, f32_to_f64(mul32(sinc_table[s_off + j + 2], mem[ls + j + 2])));
+            a3 = add64(a3, f32_to_f64(mul32(sinc_table[s_off + j + 3], mem[ls + j + 3])));
+            j += 4;
+        }
+        let sum = add64(add64(add64(a0, a1), a2), a3);
+        out[out_stride * out_sample] = f64_to_f32(sum);
+        out_sample += 1;
+        ls += int_advance;
+        sfn += frac_advance;
+        if sfn >= den_rate {
+            sfn -= den_rate;
+            ls += 1;
+        }
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+/// 3. Proved scalar `resampler_basic_interpolate_single` (`0 ULP`).
+pub fn resampler_basic_interpolate_single_base(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let os_u32: u32 = oversample as u32;
+    let den_f = u32_to_f32(den_rate);
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let prod: u32 = sfn * os_u32;
+        let offset: usize = (prod / den_rate) as usize;
+        let frac: f32 = div32(u32_to_f32(prod % den_rate), den_f);
+        let mut a0: f32 = 0.0;
+        let mut a1: f32 = 0.0;
+        let mut a2: f32 = 0.0;
+        let mut a3: f32 = 0.0;
+        let mut j: usize = 0;
+        while j < filt_len {
+            let curr_in = mem[ls + j];
+            let base = 4 + (j + 1) * oversample - offset;
+            a0 = add32(a0, mul32(curr_in, sinc_table[base - 2]));
+            a1 = add32(a1, mul32(curr_in, sinc_table[base - 1]));
+            a2 = add32(a2, mul32(curr_in, sinc_table[base]));
+            a3 = add32(a3, mul32(curr_in, sinc_table[base + 1]));
+            j += 1;
+        }
+        let (i0, i1, i2, i3) = cubic_coef(frac);
+        let sum = add32(
+            add32(add32(mul32(i0, a0), mul32(i1, a1)), mul32(i2, a2)),
+            mul32(i3, a3),
+        );
+        out[out_stride * out_sample] = sum;
+        out_sample += 1;
+        ls += int_advance;
+        sfn += frac_advance;
+        if sfn >= den_rate {
+            sfn -= den_rate;
+            ls += 1;
+        }
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+/// 4. Proved scalar `resampler_basic_interpolate_double` (`0 ULP`).
+pub fn resampler_basic_interpolate_double_base(
+    filt_len: usize,
+    oversample: usize,
+    sinc_table: &[f32],
+    mem: &[f32],
+    in_len: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_len: usize,
+    int_advance: usize,
+    frac_advance: u32,
+    den_rate: u32,
+    state: &mut [u32],
+) -> usize
+    requires {
+        (1 ≤ filt_len)
+        × (1 ≤ oversample)
+        × (oversample ≤ 1024)
+        × (1 ≤ den_rate)
+        × (1 ≤ out_stride)
+        × (frac_advance < den_rate)
+        × (in_len + filt_len - 1 ≤ length mem.now)
+        × (filt_len * oversample + 8 ≤ length sinc_table.now)
+        × (out_len * out_stride ≤ length out.old)
+        × (2 ≤ length state.old)
+        × (int_advance < 1000000)
+        × (in_len < 100000000)
+        × (out_len < 100000000)
+        × (den_rate < 2000000)
+    }
+    ensures {
+        (result ≤ out_len)
+        × (length out.new ≡ length out.old)
+        × (length state.new ≡ length state.old)
+    }
+{
+    let mut ls: usize = state[0] as usize;
+    let mut sfn: u32 = state[1];
+    if ls >= in_len || sfn >= den_rate {
+        return 0;
+    }
+    let os_u32: u32 = oversample as u32;
+    let den_f = u32_to_f32(den_rate);
+    let mut out_sample: usize = 0;
+    while ls < in_len && out_sample < out_len {
+        let prod: u32 = sfn * os_u32;
+        let offset: usize = (prod / den_rate) as usize;
+        let frac: f32 = div32(u32_to_f32(prod % den_rate), den_f);
+        let mut a0: f64 = 0.0;
+        let mut a1: f64 = 0.0;
+        let mut a2: f64 = 0.0;
+        let mut a3: f64 = 0.0;
+        let mut j: usize = 0;
+        while j < filt_len {
+            let curr_in = f32_to_f64(mem[ls + j]);
+            let base = 4 + (j + 1) * oversample - offset;
+            a0 = add64(a0, mul64(curr_in, f32_to_f64(sinc_table[base - 2])));
+            a1 = add64(a1, mul64(curr_in, f32_to_f64(sinc_table[base - 1])));
+            a2 = add64(a2, mul64(curr_in, f32_to_f64(sinc_table[base])));
+            a3 = add64(a3, mul64(curr_in, f32_to_f64(sinc_table[base + 1])));
+            j += 1;
+        }
+        let (i0, i1, i2, i3) = cubic_coef(frac);
+        let sum = add64(
+            add64(
+                add64(mul64(f32_to_f64(i0), a0), mul64(f32_to_f64(i1), a1)),
+                mul64(f32_to_f64(i2), a2),
+            ),
+            mul64(f32_to_f64(i3), a3),
+        );
+        out[out_stride * out_sample] = f64_to_f32(sum);
+        out_sample += 1;
+        ls += int_advance;
+        sfn += frac_advance;
+        if sfn >= den_rate {
+            sfn -= den_rate;
+            ls += 1;
+        }
+    }
+    state[0] = ls as u32;
+    state[1] = sfn;
+    out_sample
+}
+
+/// 5. Proved scalar `spectral_mul_accum` (`0 ULP`).
+pub fn spectral_mul_accum_base(
+    x: &[f32],
+    y: &[f32],
+    acc: &mut [f32],
+    n: usize,
+    m: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (m * n ≤ length x.now)
+        × (m * n ≤ length y.now)
+        × (n ≤ length acc.old)
+    }
+    ensures { length acc.new ≡ length acc.old }
+{
+    let mut k: usize = 0;
+    while k < n {
+        acc[k] = 0.0;
+        k += 1;
+    }
+    let mut j: usize = 0;
+    while j < m {
+        let base = j * n;
+        acc[0] = add32(acc[0], mul32(x[base], y[base]));
+        let mut i: usize = 1;
+        while i + 1 < n {
+            let xr = x[base + i];
+            let xi = x[base + i + 1];
+            let yr = y[base + i];
+            let yi = y[base + i + 1];
+            acc[i] = add32(acc[i], sub32(mul32(xr, yr), mul32(xi, yi)));
+            acc[i + 1] = add32(acc[i + 1], add32(mul32(xi, yr), mul32(xr, yi)));
+            i += 2;
+        }
+        acc[n - 1] = add32(acc[n - 1], mul32(x[base + n - 1], y[base + n - 1]));
+        j += 1;
+    }
+}
+
+/// 6. Proved scalar `weighted_spectral_mul_conj` (`0 ULP`).
+pub fn weighted_spectral_mul_conj_base(
+    w: &[f32],
+    p: f32,
+    x: &[f32],
+    y: &[f32],
+    prod: &mut [f32],
+    n: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length w.now)
+        × (n ≤ length x.now)
+        × (n ≤ length y.now)
+        × (n ≤ length prod.old)
+    }
+    ensures { length prod.new ≡ length prod.old }
+{
+    let w0 = mul32(p, w[0]);
+    prod[0] = mul32(w0, mul32(x[0], y[0]));
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 1 < n {
+        let wt = mul32(p, w[j]);
+        let xr = x[i];
+        let xi = x[i + 1];
+        let yr = y[i];
+        let yi = y[i + 1];
+        prod[i] = mul32(wt, add32(mul32(xr, yr), mul32(xi, yi)));
+        prod[i + 1] = mul32(wt, add32(mul32(neg32(xi), yr), mul32(xr, yi)));
+        i += 2;
+        j += 1;
+    }
+    let wn = mul32(p, w[j]);
+    prod[n - 1] = mul32(wn, mul32(x[n - 1], y[n - 1]));
+}
+
+/// 6b. Proved scalar fused weight gradient update across all `m` blocks (`0 ULP`).
+pub fn weighted_spectral_mul_conj_accum_all_base(
+    power_1: &[f32],
+    prop: &[f32],
+    x_freq: &[f32],
+    e_freq: &[f32],
+    w_weights: &mut [f32],
+    n: usize,
+    m: usize,
+)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n / 2 + 1 ≤ length power_1.now)
+        × (m ≤ length prop.now)
+        × ((m + 1) * n ≤ length x_freq.now)
+        × (n ≤ length e_freq.now)
+        × (m * n ≤ length w_weights.old)
+    }
+    ensures { length w_weights.new ≡ length w_weights.old }
+{
+    let mut blk: usize = m;
+    while blk > 0 {
+        blk -= 1;
+        let p = prop[blk];
+        let xbase = (blk + 1) * n;
+        let wbase = blk * n;
+        let w0 = mul32(p, power_1[0]);
+        w_weights[wbase] = add32(w_weights[wbase], mul32(w0, mul32(x_freq[xbase], e_freq[0])));
+        let mut i: usize = 1;
+        let mut j: usize = 1;
+        while i + 1 < n {
+            let wt = mul32(p, power_1[j]);
+            let xr = x_freq[xbase + i];
+            let xi = x_freq[xbase + i + 1];
+            let yr = e_freq[i];
+            let yi = e_freq[i + 1];
+            let pr = mul32(wt, add32(mul32(xr, yr), mul32(xi, yi)));
+            let pi = mul32(wt, add32(mul32(neg32(xi), yr), mul32(xr, yi)));
+            w_weights[wbase + i] = add32(w_weights[wbase + i], pr);
+            w_weights[wbase + i + 1] = add32(w_weights[wbase + i + 1], pi);
+            i += 2;
+            j += 1;
+        }
+        let wn = mul32(p, power_1[j]);
+        w_weights[wbase + n - 1] = add32(
+            w_weights[wbase + n - 1],
+            mul32(wn, mul32(x_freq[xbase + n - 1], e_freq[n - 1])),
+        );
+    }
+}
+
+/// 7. Proved scalar `power_spectrum` (`0 ULP`).
+pub fn power_spectrum_base(x: &[f32], ps: &mut [f32], n: usize)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n ≤ length x.now)
+        × (n / 2 + 1 ≤ length ps.old)
+    }
+    ensures { length ps.new ≡ length ps.old }
+{
+    ps[0] = mul32(x[0], x[0]);
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 1 < n {
+        ps[j] = add32(mul32(x[i], x[i]), mul32(x[i + 1], x[i + 1]));
+        i += 2;
+        j += 1;
+    }
+    ps[j] = mul32(x[n - 1], x[n - 1]);
+}
+
+/// 8. Proved scalar `power_spectrum_accum` (`0 ULP`).
+pub fn power_spectrum_accum_base(x: &[f32], ps: &mut [f32], n: usize)
+    requires {
+        (2 ≤ n)
+        × (n % 2 ≡ 0)
+        × (n ≤ length x.now)
+        × (n / 2 + 1 ≤ length ps.old)
+    }
+    ensures { length ps.new ≡ length ps.old }
+{
+    ps[0] = add32(ps[0], mul32(x[0], x[0]));
+    let mut i: usize = 1;
+    let mut j: usize = 1;
+    while i + 1 < n {
+        ps[j] = add32(ps[j], add32(mul32(x[i], x[i]), mul32(x[i + 1], x[i + 1])));
+        i += 2;
+        j += 1;
+    }
+    ps[j] = add32(ps[j], mul32(x[n - 1], x[n - 1]));
+}
+
+/// 9. Proved scalar `mdf_inner_prod` (`0 ULP`).
+pub fn mdf_inner_prod_base(x: &[f32], y: &[f32], len: usize) -> f32
+    requires {
+        (len ≤ length x.now)
+        × (len ≤ length y.now)
+    }
+{
+    let pairs = len / 2;
+    let mut sum: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < pairs {
+        let mut part: f32 = 0.0;
+        part = add32(part, mul32(x[2 * i], y[2 * i]));
+        part = add32(part, mul32(x[2 * i + 1], y[2 * i + 1]));
+        sum = add32(sum, part);
+        i += 1;
+    }
+    sum
+}
+
+/// 10. Proved scalar `filter_dc_notch16` (`0 ULP`).
+pub fn filter_dc_notch16_base(
+    input: &[i16],
+    radius: f32,
+    out: &mut [f32],
+    mem: &mut [f32],
+    stride: usize,
+    len: usize,
+)
+    requires {
+        (1 ≤ stride)
+        × (len * stride ≤ length input.now)
+        × (len ≤ length out.old)
+        × (2 ≤ length mem.old)
+    }
+    ensures {
+        (length out.new ≡ length out.old)
+        × (length mem.new ≡ length mem.old)
+    }
+{
+    let one_m_r = f32_to_f64(sub32(1.0, radius));
+    let den2 = f64_to_f32(add64(
+        f32_to_f64(mul32(radius, radius)),
+        mul64(mul64(0.7, one_m_r), one_m_r),
+    ));
+    let mut m0 = mem[0];
+    let mut m1 = mem[1];
+    let mut i: usize = 0;
+    while i < len {
+        let vin = i16_to_f32(input[i * stride]);
+        let vout = add32(m0, vin);
+        m0 = add32(m1, mul32(2.0, add32(neg32(vin), mul32(radius, vout))));
+        m1 = sub32(vin, mul32(den2, vout));
+        out[i] = mul32(radius, vout);
+        i += 1;
+    }
+    mem[0] = m0;
+    mem[1] = m1;
+}
+
+/// 11. Proved scalar SoA KissFFT radix-2 butterfly stage (`0 ULP`).
+pub fn kf_bfly2_soa_base(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    fstride: usize,
+    m: usize,
+    n_groups: usize,
+    ncfft: usize,
+)
+    requires {
+        (1 ≤ m)
+        × (1 ≤ n_groups)
+        × (n_groups * (2 * m) ≤ ncfft)
+        × (fstride * m ≤ ncfft)
+        × (ncfft ≤ length re.old)
+        × (ncfft ≤ length im.old)
+        × (ncfft ≤ length tw_re.now)
+        × (ncfft ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let mm = 2 * m;
+    let mut i: usize = 0;
+    while i < n_groups {
+        let base = i * mm;
+        let mut j: usize = 0;
+        while j < m {
+            let tw_idx = j * fstride;
+            let ar = re[base + j];
+            let ai = im[base + j];
+            let br = re[base + m + j];
+            let bi = im[base + m + j];
+            let twr = tw_re[tw_idx];
+            let twi = tw_im[tw_idx];
+            let tr = sub32(mul32(br, twr), mul32(bi, twi));
+            let ti = add32(mul32(br, twi), mul32(bi, twr));
+            re[base + m + j] = sub32(ar, tr);
+            im[base + m + j] = sub32(ai, ti);
+            re[base + j] = add32(ar, tr);
+            im[base + j] = add32(ai, ti);
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// 12. Proved scalar SoA KissFFT radix-4 butterfly stage (`0 ULP`).
+pub fn kf_bfly4_soa_base(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    fstride: usize,
+    m: usize,
+    n_groups: usize,
+    ncfft: usize,
+    inverse: u32,
+)
+    requires {
+        (1 ≤ m)
+        × (1 ≤ n_groups)
+        × (n_groups * (4 * m) ≤ ncfft)
+        × (fstride * (4 * m) ≤ ncfft)
+        × (ncfft ≤ length re.old)
+        × (ncfft ≤ length im.old)
+        × (ncfft ≤ length tw_re.now)
+        × (ncfft ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let mm = 4 * m;
+    let mut i: usize = 0;
+    while i < n_groups {
+        let base = i * mm;
+        let mut j: usize = 0;
+        while j < m {
+            let i0 = base + j;
+            let i1 = i0 + m;
+            let i2 = i0 + m2;
+            let i3 = i0 + m3;
+            let tw1 = j * fstride;
+            let tw2 = tw1 * 2;
+            let tw3 = tw1 * 3;
+            let f0r = re[i0]; let f0i = im[i0];
+            let f1r = re[i1]; let f1i = im[i1];
+            let f2r = re[i2]; let f2i = im[i2];
+            let f3r = re[i3]; let f3i = im[i3];
+            let t1r = tw_re[tw1]; let t1i = tw_im[tw1];
+            let t2r = tw_re[tw2]; let t2i = tw_im[tw2];
+            let t3r = tw_re[tw3]; let t3i = tw_im[tw3];
+
+            let s0r = sub32(mul32(f1r, t1r), mul32(f1i, t1i));
+            let s0i = add32(mul32(f1r, t1i), mul32(f1i, t1r));
+            let s1r = sub32(mul32(f2r, t2r), mul32(f2i, t2i));
+            let s1i = add32(mul32(f2r, t2i), mul32(f2i, t2r));
+            let s2r = sub32(mul32(f3r, t3r), mul32(f3i, t3i));
+            let s2i = add32(mul32(f3r, t3i), mul32(f3i, t3r));
+
+            let s5r = sub32(f0r, s1r);
+            let s5i = sub32(f0i, s1i);
+            let f0ar = add32(f0r, s1r);
+            let f0ai = add32(f0i, s1i);
+            let s3r = add32(s0r, s2r);
+            let s3i = add32(s0i, s2i);
+            let s4r = sub32(s0r, s2r);
+            let s4i = sub32(s0i, s2i);
+
+            re[i2] = sub32(f0ar, s3r);
+            im[i2] = sub32(f0ai, s3i);
+            re[i0] = add32(f0ar, s3r);
+            im[i0] = add32(f0ai, s3i);
+
+            if inverse != 0 {
+                re[i1] = sub32(s5r, s4i);
+                im[i1] = add32(s5i, s4r);
+                re[i3] = add32(s5r, s4i);
+                im[i3] = sub32(s5i, s4r);
+            } else {
+                re[i1] = add32(s5r, s4i);
+                im[i1] = sub32(s5i, s4r);
+                re[i3] = sub32(s5r, s4i);
+                im[i3] = add32(s5i, s4r);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn store5(
+    a: &mut [f32],
+    i0: usize, i1: usize, i2: usize, i3: usize, i4: usize,
+    v0: f32, v1: f32, v2: f32, v3: f32, v4: f32,
+)
+    requires {
+        (i0 < length a.old)
+        × (i1 < length a.old)
+        × (i2 < length a.old)
+        × (i3 < length a.old)
+        × (i4 < length a.old)
+    }
+    ensures { length a.new ≡ length a.old }
+{
+    a[i0] = v0;
+    a[i1] = v1;
+    a[i2] = v2;
+    a[i3] = v3;
+    a[i4] = v4;
+}
+
+#[inline(always)]
+fn bfly5_math(
+    s0r: f32, s0i: f32,
+    f1r: f32, f1i: f32,
+    f2r: f32, f2i: f32,
+    f3r: f32, f3i: f32,
+    f4r: f32, f4i: f32,
+    t1r: f32, t1i: f32,
+    t2r: f32, t2i: f32,
+    t3r: f32, t3i: f32,
+    t4r: f32, t4i: f32,
+    yar: f32, yai: f32,
+    ybr: f32, ybi: f32,
+) -> [f32; 10] {
+    let s1r = sub32(mul32(f1r, t1r), mul32(f1i, t1i));
+    let s1i = add32(mul32(f1r, t1i), mul32(f1i, t1r));
+    let s2r = sub32(mul32(f2r, t2r), mul32(f2i, t2i));
+    let s2i = add32(mul32(f2r, t2i), mul32(f2i, t2r));
+    let s3r = sub32(mul32(f3r, t3r), mul32(f3i, t3i));
+    let s3i = add32(mul32(f3r, t3i), mul32(f3i, t3r));
+    let s4r = sub32(mul32(f4r, t4r), mul32(f4i, t4i));
+    let s4i = add32(mul32(f4r, t4i), mul32(f4i, t4r));
+
+    let s7r = add32(s1r, s4r);
+    let s7i = add32(s1i, s4i);
+    let s10r = sub32(s1r, s4r);
+    let s10i = sub32(s1i, s4i);
+    let s8r = add32(s2r, s3r);
+    let s8i = add32(s2i, s3i);
+    let s9r = sub32(s2r, s3r);
+    let s9i = sub32(s2i, s3i);
+
+    let o0r = add32(s0r, add32(s7r, s8r));
+    let o0i = add32(s0i, add32(s7i, s8i));
+
+    let s5r = add32(add32(s0r, mul32(s7r, yar)), mul32(s8r, ybr));
+    let s5i = add32(add32(s0i, mul32(s7i, yar)), mul32(s8i, ybr));
+    let s6r = add32(mul32(s10i, yai), mul32(s9i, ybi));
+    let s6i = sub32(neg32(mul32(s10r, yai)), mul32(s9r, ybi));
+
+    let o1r = sub32(s5r, s6r);
+    let o1i = sub32(s5i, s6i);
+    let o4r = add32(s5r, s6r);
+    let o4i = add32(s5i, s6i);
+
+    let s11r = add32(add32(s0r, mul32(s7r, ybr)), mul32(s8r, yar));
+    let s11i = add32(add32(s0i, mul32(s7i, ybr)), mul32(s8i, yar));
+    let s12r = add32(neg32(mul32(s10i, ybi)), mul32(s9i, yai));
+    let s12i = sub32(mul32(s10r, ybi), mul32(s9r, yai));
+
+    let o2r = add32(s11r, s12r);
+    let o2i = add32(s11i, s12i);
+    let o3r = sub32(s11r, s12r);
+    let o3i = sub32(s11i, s12i);
+
+    [o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i]
+}
+
+/// 13. Proved scalar SoA KissFFT radix-5 butterfly stage (`0 ULP`).
+pub fn kf_bfly5_soa_base(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    fstride: usize,
+    m: usize,
+    n_groups: usize,
+    ncfft: usize,
+)
+    requires {
+        (1 ≤ m)
+        × (1 ≤ n_groups)
+        × (1 ≤ fstride)
+        × (n_groups * (5 * m) ≤ ncfft)
+        × (fstride * (5 * m) ≤ ncfft)
+        × (ncfft ≤ length re.old)
+        × (ncfft ≤ length im.old)
+        × (ncfft ≤ length tw_re.now)
+        × (ncfft ≤ length tw_im.now)
+    }
+    ensures {
+        (length re.new ≡ length re.old)
+        × (length im.new ≡ length im.old)
+    }
+{
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let mm = 5 * m;
+    let yar = tw_re[fstride * m];
+    let yai = tw_im[fstride * m];
+    let ybr = tw_re[fstride * m2];
+    let ybi = tw_im[fstride * m2];
+    let mut g: usize = 0;
+    while g < n_groups {
+        let base = g * mm;
+        let mut u: usize = 0;
+        while u < m {
+            let i0 = base + u;
+            let i1 = i0 + m;
+            let i2 = i0 + m2;
+            let i3 = i0 + m3;
+            let i4 = i0 + m4;
+            let tu1 = u * fstride;
+            let tu2 = 2 * tu1;
+            let tu3 = 3 * tu1;
+            let tu4 = 4 * tu1;
+            let out = bfly5_math(
+                re[i0], im[i0],
+                re[i1], im[i1],
+                re[i2], im[i2],
+                re[i3], im[i3],
+                re[i4], im[i4],
+                tw_re[tu1], tw_im[tu1],
+                tw_re[tu2], tw_im[tu2],
+                tw_re[tu3], tw_im[tu3],
+                tw_re[tu4], tw_im[tu4],
+                yar, yai, ybr, ybi,
+            );
+            store5(re, i0, i1, i2, i3, i4, out[0], out[2], out[4], out[6], out[8]);
+            store5(im, i0, i1, i2, i3, i4, out[1], out[3], out[5], out[7], out[9]);
+            u += 1;
+        }
+        g += 1;
+    }
+}
+
+/// 14. Proved scalar whole real FFT (`fftr2` + `* scale`, `n = 320`, `ncfft = 160`, `0 ULP`).
+pub fn spx_fftr_n320_forward_base(
+    timedata: &[f32],
+    freqdata: &mut [f32],
+    perm: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    stw_re: &[f32],
+    stw_im: &[f32],
+    tmp_re: &mut [f32],
+    tmp_im: &mut [f32],
+    scale: f32,
+)
+    requires {
+        (320 ≤ length timedata.now)
+        × (320 ≤ length freqdata.old)
+        × (160 ≤ length perm.now)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now)
+        × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old)
+        × (160 ≤ length tmp_im.old)
+    }
+    ensures {
+        (length freqdata.new ≡ length freqdata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < 160 {
+        let p = perm[i];
+        if p < 160 {
+            tmp_re[i] = timedata[2 * p];
+            tmp_im[i] = timedata[2 * p + 1];
+        }
+        i += 1;
+    }
+    kf_bfly5_soa_base(tmp_re, tmp_im, tw_re, tw_im, 32, 1, 32, 160);
+    kf_bfly2_soa_base(tmp_re, tmp_im, tw_re, tw_im, 16, 5, 16, 160);
+    kf_bfly4_soa_base(tmp_re, tmp_im, tw_re, tw_im, 4, 10, 4, 160, 0);
+    kf_bfly4_soa_base(tmp_re, tmp_im, tw_re, tw_im, 1, 40, 1, 160, 0);
+
+    let tdcr = tmp_re[0];
+    let tdci = tmp_im[0];
+    freqdata[0] = mul32(add32(tdcr, tdci), scale);
+    freqdata[319] = mul32(sub32(tdcr, tdci), scale);
+
+    let mut k: usize = 1;
+    while k <= 80 {
+        let ar = tmp_re[k];
+        let ai = tmp_im[k];
+        let br = tmp_re[160 - k];
+        let bi = tmp_im[160 - k];
+        let f2k_r = sub32(ar, br);
+        let f2k_i = add32(ai, bi);
+        let f1kr = add32(ar, br);
+        let f1ki = sub32(ai, bi);
+        let stwr = stw_re[k];
+        let stwi = stw_im[k];
+        let twr = sub32(mul32(f2k_r, stwr), mul32(f2k_i, stwi));
+        let twi = add32(mul32(f2k_i, stwr), mul32(f2k_r, stwi));
+        freqdata[2 * k - 1] = mul32(mul32(0.5, add32(f1kr, twr)), scale);
+        freqdata[2 * k] = mul32(mul32(0.5, add32(f1ki, twi)), scale);
+        freqdata[2 * (160 - k) - 1] = mul32(mul32(0.5, sub32(f1kr, twr)), scale);
+        freqdata[2 * (160 - k)] = mul32(mul32(0.5, sub32(twi, f1ki)), scale);
+        k += 1;
+    }
+}
+
+/// 15. Proved scalar whole real IFFT (`fftri2`, `n = 320`, `ncfft = 160`, `0 ULP`).
+pub fn spx_fftr_n320_inverse_base(
+    freqdata: &[f32],
+    timedata: &mut [f32],
+    perm: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    stw_re: &[f32],
+    stw_im: &[f32],
+    tmp_re: &mut [f32],
+    tmp_im: &mut [f32],
+    scr_re: &mut [f32],
+    scr_im: &mut [f32],
+)
+    requires {
+        (320 ≤ length freqdata.now)
+        × (320 ≤ length timedata.old)
+        × (160 ≤ length perm.now)
+        × (160 ≤ length tw_re.now)
+        × (160 ≤ length tw_im.now)
+        × (160 ≤ length stw_re.now)
+        × (160 ≤ length stw_im.now)
+        × (160 ≤ length tmp_re.old)
+        × (160 ≤ length tmp_im.old)
+        × (160 ≤ length scr_re.old)
+        × (160 ≤ length scr_im.old)
+    }
+    ensures {
+        (length timedata.new ≡ length timedata.old)
+        × (length tmp_re.new ≡ length tmp_re.old)
+        × (length tmp_im.new ≡ length tmp_im.old)
+        × (length scr_re.new ≡ length scr_re.old)
+        × (length scr_im.new ≡ length scr_im.old)
+    }
+{
+    tmp_re[0] = add32(freqdata[0], freqdata[319]);
+    tmp_im[0] = sub32(freqdata[0], freqdata[319]);
+
+    let mut k: usize = 1;
+    while k <= 80 {
+        let fkr = freqdata[2 * k - 1];
+        let fki = freqdata[2 * k];
+        let fnkcr = freqdata[2 * (160 - k) - 1];
+        let fnkci = neg32(freqdata[2 * (160 - k)]);
+        let fekr = add32(fkr, fnkcr);
+        let feki = add32(fki, fnkci);
+        let tmpr = sub32(fkr, fnkcr);
+        let tmpi = sub32(fki, fnkci);
+        let stwr = stw_re[k];
+        let stwi = stw_im[k];
+        let fokr = sub32(mul32(tmpr, stwr), mul32(tmpi, stwi));
+        let foki = add32(mul32(tmpr, stwi), mul32(tmpi, stwr));
+        tmp_re[k] = add32(fekr, fokr);
+        tmp_im[k] = add32(feki, foki);
+        tmp_re[160 - k] = sub32(fekr, fokr);
+        tmp_im[160 - k] = mul32(sub32(feki, foki), -1.0);
+        k += 1;
+    }
+
+    let mut i: usize = 0;
+    while i < 160 {
+        let p = perm[i];
+        if p < 160 {
+            scr_re[i] = tmp_re[p];
+            scr_im[i] = tmp_im[p];
+        }
+        i += 1;
+    }
+    kf_bfly5_soa_base(scr_re, scr_im, tw_re, tw_im, 32, 1, 32, 160);
+    kf_bfly2_soa_base(scr_re, scr_im, tw_re, tw_im, 16, 5, 16, 160);
+    kf_bfly4_soa_base(scr_re, scr_im, tw_re, tw_im, 4, 10, 4, 160, 1);
+    kf_bfly4_soa_base(scr_re, scr_im, tw_re, tw_im, 1, 40, 1, 160, 1);
+
+    let mut j: usize = 0;
+    while j < 160 {
+        timedata[2 * j] = scr_re[j];
+        timedata[2 * j + 1] = scr_im[j];
+        j += 1;
+    }
+}
+
+/// 16. Proved scalar preprocessor Ephraim-Malah gain & `sqrt` blend pass (`0 ULP`).
+pub fn preprocess_gain_pass_base(
+    prior: &[f32],
+    post: &[f32],
+    ps: &[f32],
+    gain_floor: &[f32],
+    gain: &mut [f32],
+    old_ps: &mut [f32],
+    gain2: &mut [f32],
+    n: usize,
+)
+    requires {
+        (n ≤ length prior.now)
+        × (n ≤ length post.now)
+        × (n ≤ length ps.now)
+        × (n ≤ length gain_floor.now)
+        × (n ≤ length gain.old)
+        × (n ≤ length old_ps.old)
+        × (n ≤ length gain2.old)
+    }
+    ensures {
+        (length gain.new ≡ length gain.old)
+        × (length old_ps.new ≡ length old_ps.old)
+        × (length gain2.new ≡ length gain2.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let pr = prior[i];
+        let prior_ratio = div32(pr, add32(pr, 1.0));
+        let theta = mul32(prior_ratio, add32(1.0, post[i]));
+        let integer = f64_to_f32(floor64(f32_to_f64(mul32(2.0, theta))));
+        let ind = f32_to_i32(integer);
+        let mm = if ind < 0 {
+            1.0
+        } else if ind > 19 {
+            f64_to_f32(add64(1.0, div64(0.1296, f32_to_f64(theta))))
+        } else {
+            let frac = sub32(mul32(2.0, theta), integer);
+            let iu = ind as usize;
+            let num = add32(
+                mul32(sub32(1.0, frac), HYPERGEOM_TABLE[iu]),
+                mul32(frac, HYPERGEOM_TABLE[iu + 1]),
+            );
+            f64_to_f32(div64(f32_to_f64(num), sqrt64(f32_to_f64(add32(theta, 0.0001)))))
+        };
+        let pm = mul32(prior_ratio, mm);
+        let mut g = if pm < 1.0 { pm } else { 1.0 };
+        let p = gain2[i];
+        let prev_g = gain[i];
+        if mul32(0.333, g) > prev_g {
+            g = mul32(3.0, prev_g);
+        }
+        gain[i] = g;
+        old_ps[i] = add32(mul32(0.2, old_ps[i]), mul32(mul32(0.8, mul32(g, g)), ps[i]));
+        let gf = gain_floor[i];
+        let g_clamped = if g < gf { gf } else { g };
+        gain[i] = g_clamped;
+        let tmp = f64_to_f32(add64(
+            mul64(f32_to_f64(p), sqrt64(f32_to_f64(g_clamped))),
+            mul64(f32_to_f64(sub32(1.0, p)), sqrt64(f32_to_f64(gf))),
+        ));
+        gain2[i] = mul32(tmp, tmp);
+        i += 1;
+    }
+}
+
+#[test]
+fn test_speexdsp_base()
+    panics_only_if { ⊤ }
+{
+    let x: [f32; 4] = [2.0, 3.0, 4.0, 5.0];
+    let mut ps: [f32; 3] = [0.0; 3];
+    power_spectrum_base(&x, &mut ps, 4);
+    assert_eq!(ps[0], 4.0);
+    assert_eq!(ps[1], 25.0);
+    assert_eq!(ps[2], 25.0);
+    let ip = mdf_inner_prod_base(&x, &x, 4);
+    assert_eq!(ip, 54.0);
+    let mut acc: [f32; 4] = [0.0; 4];
+    spectral_mul_accum_base(&x, &x, &mut acc, 4, 1);
+    assert_eq!(acc[0], 4.0);
+    assert_eq!(acc[1], -7.0);
+    assert_eq!(acc[2], 24.0);
+    assert_eq!(acc[3], 25.0);
+}
